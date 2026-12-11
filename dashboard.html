@@ -39,11 +39,8 @@
       margin: 0; padding: 0; min-height: 100%;
       background-color: var(--mist);
       background-image:
-        radial-gradient(62% 46% at 10% 0%, rgba(14, 165, 233, 0.14), transparent 70%),
-        radial-gradient(56% 46% at 90% 6%, rgba(16, 185, 129, 0.14), transparent 70%),
-        linear-gradient(to right, rgba(203, 213, 225, 0.38) 1px, transparent 1px),
-        linear-gradient(to bottom, rgba(203, 213, 225, 0.38) 1px, transparent 1px);
-      background-size: 100% 100%, 100% 100%, 32px 32px, 32px 32px;
+        radial-gradient(60% 45% at 10% 0%, rgba(14, 165, 233, 0.11), transparent 70%),
+        radial-gradient(55% 45% at 90% 6%, rgba(16, 185, 129, 0.11), transparent 70%);
       color: var(--ink);
       font-family: var(--font-sans);
       -webkit-font-smoothing: antialiased;
@@ -120,19 +117,22 @@
     }
     .btn-ghost:hover { border-color: var(--cobalt-border); background: var(--cobalt-soft); color: var(--cobalt); }
     .btn-upgrade {
-      height: 30px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--cobalt-border);
-      background: var(--cobalt-soft); color: var(--cobalt); font-size: 12px; font-weight: 600;
+      height: 30px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--rule);
+      background: var(--panel-solid); color: var(--ink-secondary); font-size: 12px; font-weight: 600;
       display: inline-flex; align-items: center; gap: 6px;
-      transition: background 0.15s, opacity 0.15s, box-shadow 0.15s;
+      transition: background 0.15s, border-color 0.15s, color 0.15s, opacity 0.15s, box-shadow 0.15s;
     }
-    .btn-upgrade:hover:not(:disabled) { background: #dbeafe; }
+    .btn-upgrade:hover:not(:disabled) { border-color: var(--cobalt-border); background: var(--cobalt-soft); color: var(--cobalt); }
+    .btn-upgrade.is-latest {
+      border-color: var(--jade-border); background: var(--jade-soft); color: var(--jade);
+    }
     .btn-upgrade.has-update {
       border-color: transparent;
       background: linear-gradient(135deg, var(--cobalt), var(--jade));
       color: #fff;
       box-shadow: 0 2px 8px rgba(37, 99, 235, 0.25);
     }
-    .btn-upgrade.has-update:hover:not(:disabled) { opacity: 0.92; background: linear-gradient(135deg, var(--cobalt), var(--jade)); }
+    .btn-upgrade.has-update:hover:not(:disabled) { opacity: 0.92; background: linear-gradient(135deg, var(--cobalt), var(--jade)); color: #fff; }
     .btn-upgrade .upd-dot { width: 6px; height: 6px; border-radius: 50%; background: #fde047; display: inline-block; }
     .btn-upgrade:disabled { opacity: 0.65; cursor: wait; }
     .btn-danger {
@@ -141,7 +141,7 @@
     }
     .btn-danger:hover { background: #fee2e2; }
 
-    /* 4 pastel-accented summary cards inspired by the layered architecture stack */
+    /* 4 uniform summary cards with click highlight */
     .summary-strip {
       display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px;
       margin-bottom: 18px;
@@ -151,12 +151,19 @@
       background: var(--panel); border: 1px solid var(--rule);
       box-shadow: var(--shadow-card);
       display: flex; flex-direction: column; gap: 5px; min-width: 0;
+      text-align: left; cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
     }
-    .summary-cell.tone-jade { border-color: var(--jade-border); background: linear-gradient(180deg, rgba(236, 253, 245, 0.7), rgba(255, 255, 255, 0.95)); }
-    .summary-cell.tone-azure { border-color: var(--azure-border); background: linear-gradient(180deg, rgba(240, 249, 255, 0.7), rgba(255, 255, 255, 0.95)); }
-    .summary-cell.tone-cobalt { border-color: var(--cobalt-border); background: linear-gradient(180deg, rgba(239, 246, 255, 0.7), rgba(255, 255, 255, 0.95)); }
-    .summary-cell.tone-steel { border-color: var(--steel-border); background: linear-gradient(180deg, rgba(241, 245, 249, 0.7), rgba(255, 255, 255, 0.95)); }
-    .summary-k { font-size: 12px; font-weight: 600; color: var(--ink-secondary); }
+    .summary-cell:hover {
+      border-color: var(--cobalt-border);
+      background: rgba(239, 246, 255, 0.45);
+    }
+    .summary-cell.is-selected {
+      border-color: var(--cobalt-border);
+      background: rgba(239, 246, 255, 0.72);
+      box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.22), var(--shadow-card);
+    }
+    .summary-k { font-size: 12px; font-weight: 600; color: var(--ink-secondary); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
     .summary-v { font-size: 19px; font-weight: 800; display: flex; align-items: center; gap: 7px; color: var(--ink); }
     .summary-sub { font-size: 12px; color: var(--ink-tertiary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
@@ -177,12 +184,19 @@
 
     .quota-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
     .q-item {
-      border: 1px solid var(--rule); border-radius: 11px; background: var(--panel-solid); padding: 13px 14px;
+      border: 1px solid var(--rule); border-radius: 11px; background: var(--panel-alt); padding: 13px 14px;
+      text-align: left; width: 100%; cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
     }
-    .q-item.q-0 { border-color: var(--jade-border); background: rgba(236, 253, 245, 0.45); }
-    .q-item.q-1 { border-color: var(--azure-border); background: rgba(240, 249, 255, 0.45); }
-    .q-item.q-2 { border-color: var(--cobalt-border); background: rgba(239, 246, 255, 0.45); }
-    .q-item.q-3 { border-color: var(--steel-border); background: rgba(248, 250, 252, 0.85); }
+    .q-item:hover {
+      border-color: var(--cobalt-border);
+      background: rgba(239, 246, 255, 0.45);
+    }
+    .q-item.is-selected {
+      border-color: var(--cobalt-border);
+      background: rgba(239, 246, 255, 0.72);
+      box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.22);
+    }
     .q-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; }
     .q-label { font-size: 13px; font-weight: 700; color: var(--ink); }
     .q-val { font-size: 14px; font-weight: 800; color: var(--cobalt); }
@@ -254,7 +268,7 @@
           <span class="dot off" id="topDot"></span>
           <span id="topStatus">正在读取本机状态…</span>
         </div>
-        <button class="btn-upgrade" id="upgradeBtn" type="button">更新客户端</button>
+        <button class="btn-upgrade" id="upgradeBtn" type="button">检查更新</button>
         <button class="btn-danger" id="uninstallBtn" type="button">卸载客户端</button>
       </div>
     </div>
@@ -273,27 +287,27 @@
       </div>
     </section>
 
-    <section class="summary-strip" aria-label="本机实时状态">
-      <div class="summary-cell tone-jade">
+    <section class="summary-strip" id="summaryStrip" aria-label="本机实时状态">
+      <button class="summary-cell" type="button" data-card="sync" aria-pressed="false">
         <span class="summary-k">云端同步状态</span>
         <span class="summary-v" id="sumSync"><span class="dot off"></span>待连接</span>
         <span class="summary-sub mono" id="sumSyncSub">—</span>
-      </div>
-      <div class="summary-cell tone-azure">
+      </button>
+      <button class="summary-cell" type="button" data-card="probe" aria-pressed="false">
         <span class="summary-k">本机探针渠道</span>
         <span class="summary-v" id="sumProbe"><span class="dot off"></span>检测中</span>
         <span class="summary-sub mono" id="sumProbeSub">—</span>
-      </div>
-      <div class="summary-cell tone-cobalt">
+      </button>
+      <button class="summary-cell" type="button" data-card="quotas" aria-pressed="false">
         <span class="summary-k">可用配额窗口</span>
         <span class="summary-v mono" id="sumQuotas">—</span>
         <span class="summary-sub" id="sumQuotasSub">—</span>
-      </div>
-      <div class="summary-cell tone-steel">
+      </button>
+      <button class="summary-cell" type="button" data-card="activity" aria-pressed="false">
         <span class="summary-k" id="sumActivityLabel">近 7 天本机活跃</span>
         <span class="summary-v mono" id="sumActivity">—</span>
         <span class="summary-sub mono" id="sumActivitySub">—</span>
-      </div>
+      </button>
     </section>
 
     <section class="grid-2">
@@ -364,6 +378,10 @@
     let rangeDays = 7;
     let metricMode = "used";
     let isUpgrading = false;
+    let isCheckingUpdate = false;
+    let checkNoticeText = "";
+    let checkNoticeTimer = null;
+    let selectedQuotaId = null;
 
     function escapeHtml(str) {
       return String(str ?? "")
@@ -475,17 +493,21 @@
         versionTag.textContent = `v${ver.current}`;
       }
       const upgradeEl = document.getElementById("upgradeBtn");
-      if (upgradeEl && !isUpgrading) {
+      if (upgradeEl && !isUpgrading && !isCheckingUpdate) {
+        upgradeEl.classList.remove("has-update", "is-latest");
         if (ver.updateAvailable && ver.latest) {
           upgradeEl.classList.add("has-update");
-          upgradeEl.innerHTML = `<span class="upd-dot" aria-hidden="true"></span>更新到 v${escapeHtml(ver.latest)}`;
-          upgradeEl.title = `本机 v${ver.current}，GitHub 最新 v${ver.latest}，点击无感升级`;
+          upgradeEl.innerHTML = `<span class="upd-dot" aria-hidden="true"></span>升级到 v${escapeHtml(ver.latest)}`;
+          upgradeEl.title = `检测到新版本 v${ver.latest}（当前 v${ver.current}），点击无感升级`;
+        } else if (checkNoticeText) {
+          upgradeEl.classList.add("is-latest");
+          upgradeEl.textContent = checkNoticeText;
+          upgradeEl.title = `当前已是最新版本 v${ver.current || "—"}`;
         } else {
-          upgradeEl.classList.remove("has-update");
-          upgradeEl.textContent = "更新客户端";
+          upgradeEl.textContent = "检查更新";
           upgradeEl.title = ver.latest
-            ? `已是最新 v${ver.current}（GitHub: v${ver.latest}），点击可强制重新拉取`
-            : `当前版本 v${ver.current || "—"}，点击检查并拉取更新`;
+            ? `当前已是最新 v${ver.current}，点击重新检查 GitHub 版本`
+            : `当前版本 v${ver.current || "—"}，点击检查是否有新版本`;
         }
       }
       const quotas = (ag.models && ag.models.length > 0 ? ag.models : agy.quotas) || [];
@@ -562,7 +584,7 @@
           const wUsed = weeklyQ.usedPct !== undefined ? Number(weeklyQ.usedPct) : Number((100 - wRem).toFixed(1));
           const ratio = Math.max(0, Math.min(1, wUsed / 100));
           const fmtM = (m) => (m >= 100 ? `${Math.round(m)}M` : `${m.toFixed(1)}M`);
-          refNoteEl.innerHTML = `单位换算：<span class="mono">1B = 1,000M = 10 亿 token</span> · 当前本机「Gemini · 每周」已用 <strong class="mono">${wUsed.toFixed(1)}%</strong>（按 20x 档位折算参考：高缓存约 <strong class="mono">${fmtM(1600 * ratio)}–${fmtM(3100 * ratio)}</strong> / 无缓存约 <strong class="mono">${fmtM(52 * ratio)}–${fmtM(60 * ratio)}</strong>）。`;
+          refNoteEl.innerHTML = `单位换算：<span class="mono">1B = 1,000M = 10 亿 token</span> · 当前本机「Gemini · 每周」已用 <strong class="mono">${wUsed.toFixed(1)}%</strong>（按 20x 档位折算参考：高缓存约 <strong class="mono">${fmtM(1600 * ratio)}–${fmtM(3100 * ratio)}</strong>）。`;
         } else {
           refNoteEl.innerHTML = `单位换算：<span class="mono">1B = 1,000M = 10 亿 token</span>；数据基于 2026 年 12 月 1 日额度调整后实测。`;
         }
@@ -570,21 +592,23 @@
       if (!quotas.length) {
         quotaEl.innerHTML = `<div class="empty-box">暂未读取到配额窗口（请先登录并运行一次 <code class="mono">agy</code> 或 Antigravity IDE）。</div>`;
       } else {
-        quotaEl.innerHTML = `<div class="quota-grid">${quotas.map((q, idx) => {
+        quotaEl.innerHTML = `<div class="quota-grid">${quotas.map((q) => {
           const rem = Number(q.remainingPct ?? 0);
           const used = q.usedPct !== undefined ? Number(q.usedPct) : Number((100 - rem).toFixed(1));
           const val = metricMode === "remaining" ? rem : used;
           const barCls = used >= 95 ? "crit" : used >= 75 ? "warn" : "";
           const valCls = used >= 95 ? "crit" : "";
+          const qId = String(q.modelId || q.label || "");
+          const isSel = selectedQuotaId === qId;
           return `
-            <div class="q-item q-${idx % 4}">
+            <button type="button" class="q-item${isSel ? " is-selected" : ""}" data-quota-id="${escapeHtml(qId)}" aria-pressed="${isSel ? "true" : "false"}">
               <div class="q-top">
                 <span class="q-label">${escapeHtml(q.label)}</span>
                 <span class="q-val mono ${valCls}">${val.toFixed(1)}%</span>
               </div>
               <div class="q-track"><div class="q-fill ${barCls}" style="width:${Math.max(0, Math.min(100, val))}%"></div></div>
               <div class="q-reset">${escapeHtml(fmtReset(q.resetAt, used))}</div>
-            </div>
+            </button>
           `;
         }).join("")}</div>`;
       }
@@ -617,13 +641,76 @@
       render();
     });
 
+    document.getElementById("summaryStrip").addEventListener("click", (e) => {
+      const card = e.target.closest(".summary-cell");
+      if (!card) return;
+      const already = card.classList.contains("is-selected");
+      document.querySelectorAll("#summaryStrip .summary-cell").forEach((el) => {
+        el.classList.remove("is-selected");
+        el.setAttribute("aria-pressed", "false");
+      });
+      if (!already) {
+        card.classList.add("is-selected");
+        card.setAttribute("aria-pressed", "true");
+      }
+    });
+
+    document.getElementById("quotaContainer").addEventListener("click", (e) => {
+      const card = e.target.closest(".q-item");
+      if (!card) return;
+      const id = card.getAttribute("data-quota-id") || "";
+      selectedQuotaId = selectedQuotaId === id ? null : id;
+      render();
+    });
+
+    function showTempCheckNotice(text) {
+      checkNoticeText = text;
+      if (checkNoticeTimer) clearTimeout(checkNoticeTimer);
+      render();
+      checkNoticeTimer = setTimeout(() => {
+        checkNoticeText = "";
+        render();
+      }, 3000);
+    }
+
     const upgradeBtn = document.getElementById("upgradeBtn");
     upgradeBtn.addEventListener("click", async () => {
+      const ver = snapshot?.version || {};
+      // Stage 1: No known update yet -> only check remote version, NEVER blind-restart
+      if (!ver.updateAvailable || !ver.latest) {
+        isCheckingUpdate = true;
+        upgradeBtn.disabled = true;
+        upgradeBtn.classList.remove("has-update", "is-latest");
+        upgradeBtn.textContent = "正在检查更新…";
+        try {
+          const res = await fetch("/api/local-status?checkUpdate=1", { cache: "no-store" });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          snapshot = await res.json();
+          isCheckingUpdate = false;
+          upgradeBtn.disabled = false;
+          const nextVer = snapshot?.version || {};
+          if (nextVer.updateAvailable && nextVer.latest) {
+            checkNoticeText = "";
+            render();
+          } else if (nextVer.latest) {
+            showTempCheckNotice(`已是最新 v${nextVer.current}`);
+          } else {
+            showTempCheckNotice("暂无法连接更新源");
+          }
+        } catch {
+          isCheckingUpdate = false;
+          upgradeBtn.disabled = false;
+          showTempCheckNotice("检查失败，稍后重试");
+        }
+        return;
+      }
+
+      // Stage 2: Confirmed newer version exists -> pull and seamless restart
       const prevStartedAt = snapshot?.startedAt || "";
       isUpgrading = true;
       upgradeBtn.disabled = true;
-      upgradeBtn.classList.remove("has-update");
-      upgradeBtn.textContent = "正在拉取更新…";
+      upgradeBtn.classList.remove("has-update", "is-latest");
+      upgradeBtn.textContent = `正在升级至 v${ver.latest}…`;
       try {
         const res = await fetch("/api/upgrade", {
           method: "POST",
@@ -631,9 +718,16 @@
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        if (data.skipped && data.reason === "up_to_date") {
+          isUpgrading = false;
+          upgradeBtn.disabled = false;
+          if (data.version && snapshot) snapshot.version = data.version;
+          showTempCheckNotice(`已是最新 v${data.version?.current || ver.current || ""}`);
+          return;
+        }
         upgradeBtn.textContent = data.updatedCommits > 0
           ? `已拉取 ${data.updatedCommits} 项更新，重启中…`
-          : "已同步最新版，重启中…";
+          : `已同步 v${ver.latest}，重启中…`;
         const deadline = Date.now() + 40_000;
         while (Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 1200));

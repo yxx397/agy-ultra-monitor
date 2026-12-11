@@ -642,8 +642,9 @@ test("runSelfUpgrade pulls git repo or falls back cleanly while preserving pairi
     const telemetryAfter = JSON.parse(await readFile(join(installDir, "agy-telemetry.json"), "utf8"));
     assert.equal(telemetryAfter.daily["2026-12-11"].totalTokens, 999);
 
-    // Verify /api/upgrade enforces X-Agy-Local & Origin CSRF checks
+    // Verify /api/upgrade enforces X-Agy-Local & Origin CSRF checks AND skips upgrade when already up to date
     let called = false;
+    let remoteLatest = "1.0.0";
     const srv = await startUiServer(
       { latest: { memberName: "Dev-Laptop" }, startedAt: "2026-12-11T00:00:00.000Z" },
       0,
@@ -656,32 +657,81 @@ test("runSelfUpgrade pulls git repo or falls back cleanly while preserving pairi
       {
         currentVersion: "1.0.0",
         skipInitialCheck: true,
-        checkVersionFn: async () => ({ current: "1.0.0", latest: "1.1.0", updateAvailable: true, source: "github", checkedAt: "2026-12-11T00:00:00.000Z" }),
+        checkVersionFn: async () => ({
+          current: "1.0.0",
+          latest: remoteLatest,
+          updateAvailable: remoteLatest !== "1.0.0",
+          source: "github",
+          checkedAt: "2026-12-11T00:00:00.000Z",
+        }),
       },
     );
     try {
       const { port } = srv.address();
-      const statusWithCheck = await fetch(`http://127.0.0.1:${port}/api/local-status?checkUpdate=1`).then((r) => r.json());
-      assert.equal(statusWithCheck.version.current, "1.0.0");
-      assert.equal(statusWithCheck.version.latest, "1.1.0");
-      assert.equal(statusWithCheck.version.updateAvailable, true);
-
-      const forbidden = await fetch(`http://127.0.0.1:${port}/api/upgrade`, { method: "POST" });
-      assert.equal(forbidden.status, 403);
-      assert.equal(called, false);
-
-      const okRes = await fetch(`http://127.0.0.1:${port}/api/upgrade`, {
+      // When already on latest version, POST /api/upgrade must skip without invoking onUpgrade
+      const skippedRes = await fetch(`http://127.0.0.1:${port}/api/upgrade`, {
         method: "POST",
         headers: {
           "X-Agy-Local": "1",
           Origin: `http://127.0.0.1:${port}`,
         },
       });
-      assert.equal(okRes.status, 200);
-      const body = await okRes.json();
-      assert.equal(body.ok, true);
-      assert.equal(body.source, "git");
-      assert.equal(called, true);
+      assert.equal(skippedRes.status, 200);
+      const skippedBody = await skippedRes.json();
+      assert.equal(skippedBody.ok, true);
+      assert.equal(skippedBody.skipped, true);
+      assert.equal(skippedBody.reason, "up_to_date");
+      assert.equal(called, false);
+
+      // Once a newer version is published, checkUpdate detects it and POST /api/upgrade proceeds
+      remoteLatest = "1.1.0";
+      const srvOutdated = await startUiServer(
+        { latest: { memberName: "Dev-Laptop" }, startedAt: "2026-12-11T00:00:00.000Z" },
+        0,
+        true,
+        null,
+        async () => {
+          called = true;
+          return { source: "git", updatedCommits: 1 };
+        },
+        {
+          currentVersion: "1.0.0",
+          skipInitialCheck: true,
+          checkVersionFn: async () => ({
+            current: "1.0.0",
+            latest: "1.1.0",
+            updateAvailable: true,
+            source: "github",
+            checkedAt: "2026-12-11T00:00:00.000Z",
+          }),
+        },
+      );
+      try {
+        const { port: p2 } = srvOutdated.address();
+        const statusWithCheck = await fetch(`http://127.0.0.1:${p2}/api/local-status?checkUpdate=1`).then((r) => r.json());
+        assert.equal(statusWithCheck.version.current, "1.0.0");
+        assert.equal(statusWithCheck.version.latest, "1.1.0");
+        assert.equal(statusWithCheck.version.updateAvailable, true);
+
+        const forbidden = await fetch(`http://127.0.0.1:${p2}/api/upgrade`, { method: "POST" });
+        assert.equal(forbidden.status, 403);
+        assert.equal(called, false);
+
+        const okRes = await fetch(`http://127.0.0.1:${p2}/api/upgrade`, {
+          method: "POST",
+          headers: {
+            "X-Agy-Local": "1",
+            Origin: `http://127.0.0.1:${p2}`,
+          },
+        });
+        assert.equal(okRes.status, 200);
+        const body = await okRes.json();
+        assert.equal(body.ok, true);
+        assert.equal(body.source, "git");
+        assert.equal(called, true);
+      } finally {
+        await new Promise((r) => srvOutdated.close(r));
+      }
     } finally {
       await new Promise((r) => srv.close(r));
     }

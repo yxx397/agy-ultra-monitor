@@ -7,7 +7,7 @@
 ![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-2E7D32)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0-0284C7)
 ![License: MIT](https://img.shields.io/badge/license-MIT-64748B)
-![Version](https://img.shields.io/badge/version-v1.0.0-111827)
+![Version](https://img.shields.io/badge/version-v1.1.0-111827)
 
 ![Agy Ultra Monitor 本机看板预览](docs/preview.png)
 

@@ -21,7 +21,7 @@ import { runSelfUpgrade, runUninstaller, scheduleAgentRestart } from "./install.
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const GITHUB_VERSION_URL = "https://raw.githubusercontent.com/yxx397/agy-ultra-monitor/main/version.json";
 const VERSION_CACHE_TTL_MS = 10 * 60_000;
-const VERSION_FORCE_MIN_INTERVAL_MS = 30_000;
+const VERSION_FORCE_MIN_INTERVAL_MS = 3_000;
 
 export function readLocalVersion(dir = __dirname) {
   try {
@@ -528,23 +528,37 @@ export async function startUiServer(state, port, allowEphemeralFallback = false,
         res.end(JSON.stringify({ ok: false, error: "当前模式不支持一键更新" }));
         return;
       }
+      const forceUpgrade = url.searchParams.get("force") === "1";
       upgrading = true;
-      Promise.resolve(onUpgrade())
-        .then((result) => {
-          res.writeHead(200, {
-            ...SECURITY_HEADERS,
-            "Content-Type": "application/json; charset=utf-8",
-            "Cache-Control": "no-store",
-          });
-          const { afterResponse, ...publicResult } = result || {};
-          res.end(JSON.stringify({ ok: true, ...publicResult }));
-          if (typeof afterResponse === "function") {
-            setTimeout(() => {
-              void afterResponse();
-            }, 150);
-          } else {
+      Promise.resolve(forceUpgrade ? versionInfo : refreshVersion(true))
+        .then((ver) => {
+          if (!forceUpgrade && !ver?.updateAvailable) {
             upgrading = false;
+            res.writeHead(200, {
+              ...SECURITY_HEADERS,
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-store",
+            });
+            res.end(JSON.stringify({ ok: true, skipped: true, reason: "up_to_date", version: ver }));
+            return null;
           }
+          return Promise.resolve(onUpgrade()).then((result) => {
+            res.writeHead(200, {
+              ...SECURITY_HEADERS,
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-store",
+            });
+            const { afterResponse, ...publicResult } = result || {};
+            res.end(JSON.stringify({ ok: true, ...publicResult }));
+            if (typeof afterResponse === "function") {
+              setTimeout(() => {
+                void afterResponse();
+              }, 150);
+            } else {
+              upgrading = false;
+            }
+            return null;
+          });
         })
         .catch((err) => {
           upgrading = false;
