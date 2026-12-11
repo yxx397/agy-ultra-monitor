@@ -1,0 +1,8 @@
+.DS_Store
+*.log
+config.json
+agy-telemetry.json
+statusline-upstream.json
+.env
+.env.*
+node_modules/

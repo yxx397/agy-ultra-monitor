@@ -1,0 +1,690 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agy Ultra Monitor · Google AI Ultra 20× 本机配额与 Token 看板</title>
+  <style>
+    :root {
+      --mist: #f8fafc;
+      --panel: rgba(255, 255, 255, 0.92);
+      --panel-solid: #ffffff;
+      --panel-alt: #f8fafc;
+      --ink: #0f172a;
+      --ink-secondary: #475569;
+      --ink-tertiary: #64748b;
+      --rule: #e2e8f0;
+      --cobalt: #2563eb;
+      --cobalt-soft: #eff6ff;
+      --cobalt-border: #bfdbfe;
+      --azure: #0284c7;
+      --azure-soft: #f0f9ff;
+      --azure-border: #bae6fd;
+      --jade: #059669;
+      --jade-soft: #ecfdf5;
+      --jade-border: #a7f3d0;
+      --steel: #334155;
+      --steel-soft: #f1f5f9;
+      --steel-border: #cbd5e1;
+      --amber: #d97706;
+      --crimson: #dc2626;
+      --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+      --radius: 14px;
+      --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px rgba(15, 23, 42, 0.04);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; min-height: 100%;
+      background-color: var(--mist);
+      background-image:
+        radial-gradient(62% 46% at 10% 0%, rgba(14, 165, 233, 0.14), transparent 70%),
+        radial-gradient(56% 46% at 90% 6%, rgba(16, 185, 129, 0.14), transparent 70%),
+        linear-gradient(to right, rgba(203, 213, 225, 0.38) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(203, 213, 225, 0.38) 1px, transparent 1px);
+      background-size: 100% 100%, 100% 100%, 32px 32px, 32px 32px;
+      color: var(--ink);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+    }
+    button { font: inherit; color: inherit; background: none; border: none; cursor: pointer; }
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+    .topbar {
+      position: sticky; top: 0; z-index: 10;
+      background: rgba(255, 255, 255, 0.84);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--rule);
+    }
+    .topbar-inner {
+      max-width: 1080px; margin: 0 auto; padding: 0 20px; height: 58px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; color: var(--ink); }
+    .brand-mark {
+      width: 26px; height: 26px; border-radius: 8px;
+      background: linear-gradient(135deg, var(--cobalt), var(--azure) 55%, var(--jade));
+      color: #fff; display: grid; place-items: center; font-size: 11px; font-weight: 800;
+      box-shadow: 0 2px 8px rgba(37, 99, 235, 0.25);
+    }
+    .brand-tag {
+      font-size: 11.5px; font-weight: 600; color: var(--azure);
+      padding: 3px 9px; border-radius: 999px;
+      background: var(--azure-soft); border: 1px solid var(--azure-border);
+    }
+    .brand-ver {
+      font-size: 11.5px; font-weight: 600; color: var(--ink-secondary);
+      padding: 3px 8px; border-radius: 999px;
+      background: var(--panel-solid); border: 1px solid var(--rule);
+    }
+    .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .status-chip {
+      display: inline-flex; align-items: center; gap: 7px; padding: 5px 12px;
+      border: 1px solid var(--rule); border-radius: 999px; background: var(--panel-solid);
+      font-size: 12.5px; color: var(--ink-secondary); box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--jade); flex-shrink: 0; display: inline-block; }
+    .dot.warn { background: var(--amber); }
+    .dot.off { background: var(--ink-tertiary); }
+
+    .container { max-width: 1080px; margin: 0 auto; padding: 28px 20px 56px; }
+
+    .page-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      margin-bottom: 20px; flex-wrap: wrap;
+    }
+    .page-title {
+      margin: 0; font-size: 24px; font-weight: 800; letter-spacing: -0.025em;
+      background: linear-gradient(120deg, var(--ink) 0%, var(--cobalt) 52%, var(--jade) 100%);
+      -webkit-background-clip: text; background-clip: text; color: transparent;
+    }
+
+    .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .seg-group {
+      display: inline-flex; border: 1px solid var(--rule); border-radius: 999px;
+      background: var(--panel-solid); padding: 3px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+    }
+    .seg-btn {
+      padding: 5px 12px; font-size: 12.5px; font-weight: 600; border-radius: 999px;
+      color: var(--ink-secondary); transition: background 0.15s, color 0.15s;
+    }
+    .seg-btn.active {
+      background: linear-gradient(135deg, var(--cobalt), var(--azure));
+      color: #fff; box-shadow: 0 2px 6px rgba(37, 99, 235, 0.22);
+    }
+    .btn-ghost {
+      height: 34px; padding: 0 13px; border-radius: 999px; border: 1px solid var(--rule);
+      background: var(--panel-solid); font-size: 12.5px; font-weight: 600; color: var(--ink-secondary);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+    }
+    .btn-ghost:hover { border-color: var(--cobalt-border); background: var(--cobalt-soft); color: var(--cobalt); }
+    .btn-upgrade {
+      height: 30px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--cobalt-border);
+      background: var(--cobalt-soft); color: var(--cobalt); font-size: 12px; font-weight: 600;
+      display: inline-flex; align-items: center; gap: 6px;
+      transition: background 0.15s, opacity 0.15s, box-shadow 0.15s;
+    }
+    .btn-upgrade:hover:not(:disabled) { background: #dbeafe; }
+    .btn-upgrade.has-update {
+      border-color: transparent;
+      background: linear-gradient(135deg, var(--cobalt), var(--jade));
+      color: #fff;
+      box-shadow: 0 2px 8px rgba(37, 99, 235, 0.25);
+    }
+    .btn-upgrade.has-update:hover:not(:disabled) { opacity: 0.92; background: linear-gradient(135deg, var(--cobalt), var(--jade)); }
+    .btn-upgrade .upd-dot { width: 6px; height: 6px; border-radius: 50%; background: #fde047; display: inline-block; }
+    .btn-upgrade:disabled { opacity: 0.65; cursor: wait; }
+    .btn-danger {
+      height: 30px; padding: 0 12px; border-radius: 999px; border: 1px solid #fecaca;
+      background: #fef2f2; color: var(--crimson); font-size: 12px; font-weight: 600;
+    }
+    .btn-danger:hover { background: #fee2e2; }
+
+    /* 4 pastel-accented summary cards inspired by the layered architecture stack */
+    .summary-strip {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px;
+      margin-bottom: 18px;
+    }
+    .summary-cell {
+      padding: 15px 17px; border-radius: var(--radius);
+      background: var(--panel); border: 1px solid var(--rule);
+      box-shadow: var(--shadow-card);
+      display: flex; flex-direction: column; gap: 5px; min-width: 0;
+    }
+    .summary-cell.tone-jade { border-color: var(--jade-border); background: linear-gradient(180deg, rgba(236, 253, 245, 0.7), rgba(255, 255, 255, 0.95)); }
+    .summary-cell.tone-azure { border-color: var(--azure-border); background: linear-gradient(180deg, rgba(240, 249, 255, 0.7), rgba(255, 255, 255, 0.95)); }
+    .summary-cell.tone-cobalt { border-color: var(--cobalt-border); background: linear-gradient(180deg, rgba(239, 246, 255, 0.7), rgba(255, 255, 255, 0.95)); }
+    .summary-cell.tone-steel { border-color: var(--steel-border); background: linear-gradient(180deg, rgba(241, 245, 249, 0.7), rgba(255, 255, 255, 0.95)); }
+    .summary-k { font-size: 12px; font-weight: 600; color: var(--ink-secondary); }
+    .summary-v { font-size: 19px; font-weight: 800; display: flex; align-items: center; gap: 7px; color: var(--ink); }
+    .summary-sub { font-size: 12px; color: var(--ink-tertiary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 18px; }
+    .panel {
+      background: var(--panel); border: 1px solid var(--rule); border-radius: var(--radius);
+      padding: 20px; box-shadow: var(--shadow-card);
+    }
+    .panel-head {
+      display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 14px; flex-wrap: wrap;
+    }
+    .panel-title { margin: 0; font-size: 15px; font-weight: 700; color: var(--ink); }
+    .panel-meta {
+      font-size: 12px; font-weight: 600; color: var(--cobalt);
+      background: var(--cobalt-soft); border: 1px solid var(--cobalt-border);
+      padding: 2px 9px; border-radius: 999px;
+    }
+
+    .quota-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .q-item {
+      border: 1px solid var(--rule); border-radius: 11px; background: var(--panel-solid); padding: 13px 14px;
+    }
+    .q-item.q-0 { border-color: var(--jade-border); background: rgba(236, 253, 245, 0.45); }
+    .q-item.q-1 { border-color: var(--azure-border); background: rgba(240, 249, 255, 0.45); }
+    .q-item.q-2 { border-color: var(--cobalt-border); background: rgba(239, 246, 255, 0.45); }
+    .q-item.q-3 { border-color: var(--steel-border); background: rgba(248, 250, 252, 0.85); }
+    .q-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+    .q-label { font-size: 13px; font-weight: 700; color: var(--ink); }
+    .q-val { font-size: 14px; font-weight: 800; color: var(--cobalt); }
+    .q-val.crit { color: var(--crimson); }
+    .q-track { height: 7px; border-radius: 999px; background: var(--steel-soft); overflow: hidden; margin-bottom: 7px; }
+    .q-fill {
+      height: 100%; border-radius: 999px;
+      background: linear-gradient(90deg, var(--cobalt), var(--azure) 55%, var(--jade));
+      transition: width 0.25s;
+    }
+    .q-fill.warn { background: var(--amber); }
+    .q-fill.crit { background: var(--crimson); }
+    .q-reset { font-size: 11.5px; color: var(--ink-tertiary); }
+
+    .chart-svg { width: 100%; height: 185px; display: block; }
+    .empty-box {
+      padding: 26px 16px; text-align: center; color: var(--ink-secondary); font-size: 13px;
+      border: 1px dashed var(--steel-border); border-radius: 12px; background: var(--panel-solid);
+    }
+
+    .ref-sub { margin: 0 0 14px; font-size: 12.5px; color: var(--ink-secondary); }
+    .table-wrap { overflow-x: auto; border: 1px solid var(--rule); border-radius: 11px; background: var(--panel-solid); }
+    .quota-table { width: 100%; border-collapse: collapse; font-size: 13px; text-align: left; }
+    .quota-table th {
+      padding: 11px 14px; font-size: 12px; font-weight: 700; color: var(--ink-secondary);
+      background: var(--steel-soft); border-bottom: 1px solid var(--rule); white-space: nowrap;
+    }
+    .quota-table td {
+      padding: 12px 14px; border-bottom: 1px solid var(--rule); color: var(--ink); vertical-align: middle;
+    }
+    .quota-table tbody tr:last-child td { border-bottom: none; }
+    .quota-table tbody tr.is-current {
+      background: linear-gradient(90deg, rgba(236, 253, 245, 0.55), rgba(239, 246, 255, 0.65));
+    }
+    .tier-name { font-weight: 700; display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+    .tier-badge {
+      font-size: 11px; font-weight: 700; color: var(--jade);
+      background: var(--jade-soft); border: 1px solid var(--jade-border);
+      padding: 2px 7px; border-radius: 999px;
+    }
+    .mult-pill {
+      display: inline-block; font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+      background: var(--cobalt-soft); color: var(--cobalt); border: 1px solid var(--cobalt-border);
+    }
+    .is-current .mult-pill {
+      background: linear-gradient(135deg, var(--cobalt), var(--jade)); color: #fff; border-color: transparent;
+    }
+
+    @media (max-width: 860px) {
+      .summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 560px) {
+      .summary-strip, .quota-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark">AU</span>
+        <span>Agy Ultra Monitor</span>
+        <span class="brand-tag">仅本机可见 127.0.0.1</span>
+        <span class="brand-ver mono" id="versionTag">v—</span>
+      </div>
+      <div class="topbar-right">
+        <div class="status-chip">
+          <span class="dot off" id="topDot"></span>
+          <span id="topStatus">正在读取本机状态…</span>
+        </div>
+        <button class="btn-upgrade" id="upgradeBtn" type="button">更新客户端</button>
+        <button class="btn-danger" id="uninstallBtn" type="button">卸载客户端</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="page-head">
+      <h1 class="page-title">Google AI Ultra 20× 本机配额与同步状态</h1>
+      <div class="controls">
+        <div class="seg-group" id="rangeGroup" role="group" aria-label="统计周期">
+          <button class="seg-btn active" data-days="7" type="button">近 7 天</button>
+          <button class="seg-btn" data-days="15" type="button">近 15 天</button>
+          <button class="seg-btn" data-days="30" type="button">近 30 天</button>
+        </div>
+        <button class="btn-ghost" id="metricToggleBtn" type="button">显示：已用 % ⇅</button>
+      </div>
+    </section>
+
+    <section class="summary-strip" aria-label="本机实时状态">
+      <div class="summary-cell tone-jade">
+        <span class="summary-k">云端同步状态</span>
+        <span class="summary-v" id="sumSync"><span class="dot off"></span>待连接</span>
+        <span class="summary-sub mono" id="sumSyncSub">—</span>
+      </div>
+      <div class="summary-cell tone-azure">
+        <span class="summary-k">本机探针渠道</span>
+        <span class="summary-v" id="sumProbe"><span class="dot off"></span>检测中</span>
+        <span class="summary-sub mono" id="sumProbeSub">—</span>
+      </div>
+      <div class="summary-cell tone-cobalt">
+        <span class="summary-k">可用配额窗口</span>
+        <span class="summary-v mono" id="sumQuotas">—</span>
+        <span class="summary-sub" id="sumQuotasSub">—</span>
+      </div>
+      <div class="summary-cell tone-steel">
+        <span class="summary-k" id="sumActivityLabel">近 7 天本机活跃</span>
+        <span class="summary-v mono" id="sumActivity">—</span>
+        <span class="summary-sub mono" id="sumActivitySub">—</span>
+      </div>
+    </section>
+
+    <section class="grid-2">
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">当前配额窗口（5h / 每周）</h2>
+          <span class="panel-meta mono" id="accountMeta">—</span>
+        </div>
+        <div id="quotaContainer"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title" id="chartTitle">近 7 天本机每日活跃会话</h2>
+          <span class="panel-meta mono" id="chartMeta">—</span>
+        </div>
+        <svg class="chart-svg" id="dailyChart" viewBox="0 0 500 185" role="img" aria-label="本机每日活跃趋势"></svg>
+      </div>
+    </section>
+
+    <section class="panel" aria-label="Google AI 订阅方案额度对照表">
+      <div class="panel-head" style="margin-bottom:6px;">
+        <h2 class="panel-title">各档位核心参数与每周 Neon 额度对照表（2026 年 12 月最新额度版）</h2>
+        <span class="panel-meta">基准模型：Gemini 4 Neon · 2026-12-01 实测</span>
+      </div>
+      <p class="ref-sub" id="refLiveNote">单位换算：<span class="mono">1B = 1,000M = 10 亿 token</span>；数据基于 2026 年 12 月 1 日额度调整后实测。</p>
+      <div class="table-wrap">
+        <table class="quota-table">
+          <thead>
+            <tr>
+              <th>订阅档位</th>
+              <th>美国官方月费</th>
+              <th>额度倍率</th>
+              <th>高缓存命中 (~85%+) 实际周吞吐</th>
+              <th>无缓存 (0% 缓存) 纯新输入/输出上限</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="tier-name">Google AI Pro</span></td>
+              <td class="mono">$19.99</td>
+              <td><span class="mult-pill mono">1x</span></td>
+              <td class="mono">约 78M – 145M</td>
+              <td class="mono">约 2.5M – 3M</td>
+            </tr>
+            <tr>
+              <td><span class="tier-name">Google AI Ultra 5x</span></td>
+              <td class="mono">$99.99</td>
+              <td><span class="mult-pill mono">5x</span></td>
+              <td class="mono">约 390M – 700M</td>
+              <td class="mono">约 13M – 15M</td>
+            </tr>
+            <tr class="is-current">
+              <td><span class="tier-name">Google AI Ultra 20x <span class="tier-badge">当前家庭组</span></span></td>
+              <td class="mono"><strong>$199.99</strong></td>
+              <td><span class="mult-pill mono">20x</span></td>
+              <td class="mono"><strong>约 1,600M – 3,100M</strong></td>
+              <td class="mono"><strong>约 52M – 60M</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let snapshot = null;
+    let rangeDays = 7;
+    let metricMode = "used";
+    let isUpgrading = false;
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;");
+    }
+
+    function fmtTokens(value) {
+      const n = Number(value || 0);
+      if (n <= 0) return "0";
+      if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
+      if (n >= 100_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+      if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+      if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+      return String(Math.round(n));
+    }
+
+    const cnDateFmt = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    });
+
+    function fmtAgo(iso) {
+      if (!iso) return "尚未同步";
+      const sec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+      if (sec < 60) return `${sec} 秒前`;
+      if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前`;
+      return `${Math.floor(sec / 3600)} 小时前`;
+    }
+
+    function fmtReset(iso, usedPct) {
+      if (!iso) return usedPct === 0 ? "未触发窗口" : "—";
+      const diff = Math.max(0, Math.floor((new Date(iso).getTime() - Date.now()) / 1000));
+      if (diff === 0) return "即将重置";
+      const d = Math.floor(diff / 86400);
+      const h = Math.floor((diff % 86400) / 3600);
+      const m = Math.floor((diff % 3600) / 60);
+      if (d > 0) return `${d}天 ${h}小时后重置`;
+      if (h > 0) return `${h}小时 ${m}分钟后重置`;
+      return `${m}分钟后重置`;
+    }
+
+    function buildDailyWindow(daily30, days) {
+      const map = new Map((daily30 || []).map((d) => [d.date, d]));
+      const out = [];
+      const now = new Date();
+      for (let i = days - 1; i >= 0; i -= 1) {
+        const dt = new Date(now.getTime() - i * 86400_000);
+        const key = cnDateFmt.format(dt);
+        const found = map.get(key);
+        out.push({
+          date: key.slice(5),
+          sessions: Number(found?.sessions ?? 0),
+          tokens: Number(found?.tokens ?? 0),
+        });
+      }
+      return out;
+    }
+
+    function renderChart(points, useTokens) {
+      const svg = document.getElementById("dailyChart");
+      const W = 500, H = 185, padL = 28, padR = 12, padT = 16, padB = 26;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const maxVal = Math.max(useTokens ? 1000 : 2, ...points.map((p) => (useTokens ? p.tokens : p.sessions)));
+      const step = plotW / Math.max(1, points.length);
+      const bw = Math.max(4, Math.min(26, step * 0.62));
+
+      let html = `
+        <defs>
+          <linearGradient id="airyBarGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#059669" />
+            <stop offset="55%" stop-color="#0284c7" />
+            <stop offset="100%" stop-color="#2563eb" />
+          </linearGradient>
+        </defs>
+        <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#e2e8f0" />
+      `;
+      points.forEach((p, idx) => {
+        const val = useTokens ? p.tokens : p.sessions;
+        const x = padL + idx * step + (step - bw) / 2;
+        const h = val > 0 ? Math.max(3, (val / maxVal) * plotH) : 2;
+        const y = padT + plotH - h;
+        const tip = useTokens ? `${p.date}: ${fmtTokens(p.tokens)} Token (${p.sessions} 会话)` : `${p.date}: ${p.sessions} 会话`;
+        html += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${val > 0 ? "url(#airyBarGrad)" : "#e2e8f0"}"><title>${tip}</title></rect>`;
+        const showLabel = points.length <= 7 || idx % (points.length === 15 ? 3 : 5) === 0 || idx === points.length - 1;
+        if (showLabel) {
+          html += `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#64748b" font-size="10.5">${p.date}</text>`;
+        }
+      });
+      svg.innerHTML = html;
+    }
+
+    function render() {
+      const topDot = document.getElementById("topDot");
+      const topStatus = document.getElementById("topStatus");
+      if (!snapshot) return;
+
+      const ag = snapshot.antigravity || {};
+      const agy = snapshot.agyCli || {};
+      const sync = snapshot.sync || {};
+      const ver = snapshot.version || {};
+      const versionTag = document.getElementById("versionTag");
+      if (versionTag && ver.current) {
+        versionTag.textContent = `v${ver.current}`;
+      }
+      const upgradeEl = document.getElementById("upgradeBtn");
+      if (upgradeEl && !isUpgrading) {
+        if (ver.updateAvailable && ver.latest) {
+          upgradeEl.classList.add("has-update");
+          upgradeEl.innerHTML = `<span class="upd-dot" aria-hidden="true"></span>更新到 v${escapeHtml(ver.latest)}`;
+          upgradeEl.title = `本机 v${ver.current}，GitHub 最新 v${ver.latest}，点击无感升级`;
+        } else {
+          upgradeEl.classList.remove("has-update");
+          upgradeEl.textContent = "更新客户端";
+          upgradeEl.title = ver.latest
+            ? `已是最新 v${ver.current}（GitHub: v${ver.latest}），点击可强制重新拉取`
+            : `当前版本 v${ver.current || "—"}，点击检查并拉取更新`;
+        }
+      }
+      const quotas = (ag.models && ag.models.length > 0 ? ag.models : agy.quotas) || [];
+      const host = (() => {
+        try { return snapshot.endpoint ? new URL(snapshot.endpoint).host : null; } catch { return null; }
+      })();
+
+      const sumSync = document.getElementById("sumSync");
+      const sumSyncSub = document.getElementById("sumSyncSub");
+      if (sync.status === "ok") {
+        topDot.className = "dot";
+        topStatus.textContent = `已连接 ${host || "远端看板"} · ${fmtAgo(sync.lastSuccessAt)}`;
+        sumSync.innerHTML = `<span class="dot"></span>正常同步`;
+        sumSyncSub.textContent = `${host || "远端看板"} · ${fmtAgo(sync.lastSuccessAt)}`;
+      } else if (sync.status === "error") {
+        topDot.className = "dot warn";
+        topStatus.textContent = `同步重试中 (${sync.lastError || "network"})`;
+        sumSync.innerHTML = `<span class="dot warn"></span>同步重试中`;
+        sumSyncSub.textContent = sync.lastError || "等待网络恢复";
+      } else {
+        topDot.className = "dot off";
+        topStatus.textContent = "仅本机模式";
+        sumSync.innerHTML = `<span class="dot off"></span>仅本机`;
+        sumSyncSub.textContent = "未绑定远端";
+      }
+
+      const sumProbe = document.getElementById("sumProbe");
+      const sumProbeSub = document.getElementById("sumProbeSub");
+      if (ag.status === "connected" && (ag.models?.length ?? 0) > 0) {
+        sumProbe.innerHTML = `<span class="dot"></span>Antigravity IDE`;
+        sumProbeSub.textContent = `PID ${ag.pid} · ${snapshot.platform}`;
+      } else if (agy.status === "running") {
+        sumProbe.innerHTML = `<span class="dot"></span>agy CLI 运行中`;
+        const pids = agy.pids || [];
+        sumProbeSub.textContent = pids.length > 1
+          ? `${pids.length} 个 agy 进程 · ${snapshot.platform}`
+          : pids.length === 1
+            ? `PID ${pids[0]} · ${snapshot.platform}`
+            : snapshot.platform;
+      } else {
+        sumProbe.innerHTML = `<span class="dot off"></span>后台待命`;
+        sumProbeSub.textContent = `历史会话 ${agy.totalSessions ?? 0} 个 · ${snapshot.platform}`;
+      }
+
+      const available = quotas.filter((q) => Number(q.remainingPct) > 0).length;
+      document.getElementById("sumQuotas").textContent = quotas.length ? `${available} / ${quotas.length}` : "—";
+      document.getElementById("sumQuotasSub").textContent = quotas.length ? "未触顶窗口数量" : "待运行 agy 或 IDE 后探测";
+
+      const points = buildDailyWindow(agy.dailyActivity30, rangeDays);
+      const totalSessions = points.reduce((s, p) => s + p.sessions, 0);
+      const totalTokens = points.reduce((s, p) => s + p.tokens, 0);
+      const useTokens = totalTokens > 0;
+      const peakSessions = Math.max(0, ...points.map((p) => p.sessions));
+      const peakTokens = Math.max(0, ...points.map((p) => p.tokens));
+      document.getElementById("sumActivityLabel").textContent = useTokens ? `近 ${rangeDays} 天消耗 Token` : `近 ${rangeDays} 天本机活跃`;
+      document.getElementById("sumActivity").textContent = useTokens ? fmtTokens(totalTokens) : `${totalSessions} 会话`;
+      document.getElementById("sumActivitySub").textContent = useTokens
+        ? `共 ${totalSessions} 会话 · 今日 ${agy.activeSessionsToday ?? 0} 会话`
+        : `今日 ${agy.activeSessionsToday ?? 0} 会话 · agy 交互后自动记 Token`;
+
+      document.getElementById("accountMeta").textContent = ag.accountEmail || agy.accountEmail || snapshot.familyAccount || snapshot.memberName || "本机设备";
+      document.getElementById("chartTitle").textContent = useTokens ? `近 ${rangeDays} 天每日 Token 消耗` : `近 ${rangeDays} 天本机每日活跃会话`;
+      document.getElementById("chartMeta").textContent = useTokens
+        ? `日均 ${fmtTokens(Math.round(totalTokens / rangeDays))} · 峰值 ${fmtTokens(peakTokens)}`
+        : `日均 ${(totalSessions / rangeDays).toFixed(1)} 会话 · 峰值 ${peakSessions} 会话`;
+      renderChart(points, useTokens);
+
+      const quotaEl = document.getElementById("quotaContainer");
+      const weeklyQ = quotas.find((q) => q.modelId === "gemini-weekly" || (q.window === "weekly" && /gemini/i.test(q.label || "")));
+      const refNoteEl = document.getElementById("refLiveNote");
+      if (refNoteEl) {
+        if (weeklyQ) {
+          const wRem = Number(weeklyQ.remainingPct ?? 0);
+          const wUsed = weeklyQ.usedPct !== undefined ? Number(weeklyQ.usedPct) : Number((100 - wRem).toFixed(1));
+          const ratio = Math.max(0, Math.min(1, wUsed / 100));
+          const fmtM = (m) => (m >= 100 ? `${Math.round(m)}M` : `${m.toFixed(1)}M`);
+          refNoteEl.innerHTML = `单位换算：<span class="mono">1B = 1,000M = 10 亿 token</span> · 当前本机「Gemini · 每周」已用 <strong class="mono">${wUsed.toFixed(1)}%</strong>（按 20x 档位折算参考：高缓存约 <strong class="mono">${fmtM(1600 * ratio)}–${fmtM(3100 * ratio)}</strong> / 无缓存约 <strong class="mono">${fmtM(52 * ratio)}–${fmtM(60 * ratio)}</strong>）。`;
+        } else {
+          refNoteEl.innerHTML = `单位换算：<span class="mono">1B = 1,000M = 10 亿 token</span>；数据基于 2026 年 12 月 1 日额度调整后实测。`;
+        }
+      }
+      if (!quotas.length) {
+        quotaEl.innerHTML = `<div class="empty-box">暂未读取到配额窗口（请先登录并运行一次 <code class="mono">agy</code> 或 Antigravity IDE）。</div>`;
+      } else {
+        quotaEl.innerHTML = `<div class="quota-grid">${quotas.map((q, idx) => {
+          const rem = Number(q.remainingPct ?? 0);
+          const used = q.usedPct !== undefined ? Number(q.usedPct) : Number((100 - rem).toFixed(1));
+          const val = metricMode === "remaining" ? rem : used;
+          const barCls = used >= 95 ? "crit" : used >= 75 ? "warn" : "";
+          const valCls = used >= 95 ? "crit" : "";
+          return `
+            <div class="q-item q-${idx % 4}">
+              <div class="q-top">
+                <span class="q-label">${escapeHtml(q.label)}</span>
+                <span class="q-val mono ${valCls}">${val.toFixed(1)}%</span>
+              </div>
+              <div class="q-track"><div class="q-fill ${barCls}" style="width:${Math.max(0, Math.min(100, val))}%"></div></div>
+              <div class="q-reset">${escapeHtml(fmtReset(q.resetAt, used))}</div>
+            </div>
+          `;
+        }).join("")}</div>`;
+      }
+    }
+
+    async function poll(checkUpdate = false) {
+      try {
+        const res = await fetch(checkUpdate ? "/api/local-status?checkUpdate=1" : "/api/local-status", { cache: "no-store" });
+        if (res.ok) {
+          snapshot = await res.json();
+          render();
+        }
+      } catch {
+        // Ignore transient local poll failure
+      }
+    }
+
+    document.querySelectorAll("#rangeGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#rangeGroup .seg-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        rangeDays = Number(btn.getAttribute("data-days"));
+        render();
+      });
+    });
+
+    document.getElementById("metricToggleBtn").addEventListener("click", (e) => {
+      metricMode = metricMode === "remaining" ? "used" : "remaining";
+      e.currentTarget.textContent = metricMode === "remaining" ? "显示：剩余 % ⇅" : "显示：已用 % ⇅";
+      render();
+    });
+
+    const upgradeBtn = document.getElementById("upgradeBtn");
+    upgradeBtn.addEventListener("click", async () => {
+      const prevStartedAt = snapshot?.startedAt || "";
+      isUpgrading = true;
+      upgradeBtn.disabled = true;
+      upgradeBtn.classList.remove("has-update");
+      upgradeBtn.textContent = "正在拉取更新…";
+      try {
+        const res = await fetch("/api/upgrade", {
+          method: "POST",
+          headers: { "X-Agy-Local": "1" },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        upgradeBtn.textContent = data.updatedCommits > 0
+          ? `已拉取 ${data.updatedCommits} 项更新，重启中…`
+          : "已同步最新版，重启中…";
+        const deadline = Date.now() + 40_000;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 1200));
+          try {
+            const check = await fetch("/api/local-status", { cache: "no-store" });
+            if (check.ok) {
+              const next = await check.json();
+              if (next.startedAt && next.startedAt !== prevStartedAt) {
+                window.location.reload();
+                return;
+              }
+            }
+          } catch {
+            // Expected while launchd/service briefly restarts
+          }
+        }
+        window.location.reload();
+      } catch (err) {
+        isUpgrading = false;
+        upgradeBtn.disabled = false;
+        render();
+        window.alert(`更新失败：${err?.message || "请检查网络后重试"}`);
+      }
+    });
+
+    const uninstallBtn = document.getElementById("uninstallBtn");
+    uninstallBtn.addEventListener("click", async () => {
+      if (!window.confirm("确定停用开机自启并彻底卸载 Agy Ultra Monitor 吗？")) return;
+      uninstallBtn.disabled = true;
+      uninstallBtn.textContent = "正在卸载…";
+      try {
+        const res = await fetch("/api/uninstall", {
+          method: "POST",
+          headers: { "X-Agy-Local": "1" },
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        clearInterval(pollTimer);
+        document.querySelector(".container").innerHTML = `<div class="empty-box" style="margin-top:24px;"><strong>已完成彻底卸载</strong><br /><br />开机后台自启与本机配置目录已清理，现在可以直接关闭此页面。</div>`;
+        document.getElementById("topDot").className = "dot off";
+        document.getElementById("topStatus").textContent = "已卸载";
+        upgradeBtn.remove();
+        uninstallBtn.remove();
+      } catch {
+        uninstallBtn.disabled = false;
+        uninstallBtn.textContent = "卸载客户端";
+        window.alert("卸载失败，可在终端运行 node ~/.agy-ultra-monitor/install.mjs --uninstall");
+      }
+    });
+
+    poll(true);
+    const pollTimer = setInterval(() => poll(false), 5000);
+  </script>
+</body>
+</html>

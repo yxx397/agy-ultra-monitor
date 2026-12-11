@@ -1,0 +1,753 @@
+import { createHash } from "node:crypto";
+import { readFileSync, realpathSync } from "node:fs";
+import { access, readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import os from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  computePoolDelta,
+  defaultAgyStatePaths,
+  discoverAgyCliProcesses,
+  discoverAntigravityProcesses,
+  probeAgyCliActivity,
+  probeAgyTranscriptTokens,
+  queryAgyCliUsage,
+  queryAntigravityQuota,
+  readGeminiTelemetryDelta,
+} from "./probe.mjs";
+import { runSelfUpgrade, runUninstaller, scheduleAgentRestart } from "./install.mjs";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const GITHUB_VERSION_URL = "https://raw.githubusercontent.com/yxx397/agy-ultra-monitor/main/version.json";
+const VERSION_CACHE_TTL_MS = 10 * 60_000;
+const VERSION_FORCE_MIN_INTERVAL_MS = 30_000;
+
+export function readLocalVersion(dir = __dirname) {
+  try {
+    const parsed = JSON.parse(readFileSync(join(dir, "version.json"), "utf8"));
+    const v = typeof parsed?.version === "string" ? parsed.version.trim().replace(/^v/i, "") : "";
+    return /^\d+\.\d+\.\d+/.test(v) ? v : "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
+
+export function compareSemver(a, b) {
+  const parse = (v) => String(v || "0.0.0").trim().replace(/^v/i, "").split(".").slice(0, 3).map((n) => Number.parseInt(n, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i += 1) {
+    if ((pa[i] ?? 0) > (pb[i] ?? 0)) return 1;
+    if ((pa[i] ?? 0) < (pb[i] ?? 0)) return -1;
+  }
+  return 0;
+}
+
+export async function checkRemoteVersion({
+  currentVersion = readLocalVersion(),
+  serverOrigin = "",
+  fetchImpl = fetch,
+} = {}) {
+  const sources = [{ url: GITHUB_VERSION_URL, source: "github" }];
+  if (serverOrigin) {
+    sources.push({ url: `${serverOrigin.replace(/\/+$/, "")}/family-agent/version.json`, source: "server" });
+  }
+  const ts = Date.now();
+  for (const item of sources) {
+    try {
+      const res = await fetchImpl(`${item.url}?t=${ts}`, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      const latest = typeof data?.version === "string" ? data.version.trim().replace(/^v/i, "") : "";
+      if (!/^\d+\.\d+\.\d+/.test(latest)) continue;
+      return {
+        current: currentVersion,
+        latest,
+        updateAvailable: compareSemver(latest, currentVersion) > 0,
+        source: item.source,
+        checkedAt: new Date().toISOString(),
+      };
+    } catch {
+      // Try next source
+    }
+  }
+  return {
+    current: currentVersion,
+    latest: null,
+    updateAvailable: false,
+    source: null,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+export const defaultAgentConfigPath = () => join(process.env.AGY_MONITOR_DIR || join(os.homedir(), ".agy-ultra-monitor"), "config.json");
+
+export function resolveIngestEndpoint(endpointOrServer) {
+  const raw = String(endpointOrServer || "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1" || parsed.hostname === "[::1]";
+    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback)) {
+      return "";
+    }
+  } catch {
+    return "";
+  }
+  if (/\/api\/family-usage\/ingest\/?$/.test(raw)) return raw.replace(/\/+$/, "");
+  return `${raw.replace(/\/+$/, "")}/api/family-usage/ingest`;
+}
+
+export function isAllowedLoopbackHost(host) {
+  return typeof host === "string" && /^(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/i.test(host.trim());
+}
+
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:",
+};
+
+export function loadSavedConfig(configPath = defaultAgentConfigPath()) {
+  try {
+    const parsed = JSON.parse(readFileSync(configPath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function loadHookTelemetry(telemetryPath) {
+  try {
+    const parsed = JSON.parse(readFileSync(telemetryPath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : { daily: {}, lastEmail: null };
+  } catch {
+    return { daily: {}, lastEmail: null };
+  }
+}
+
+export function overlayLiveHookTelemetry(snapshot, telemetryPath, expectedAccount = "") {
+  if (!snapshot || !telemetryPath) return snapshot;
+  const hook = loadHookTelemetry(telemetryPath);
+  const hookDaily = hook.daily && typeof hook.daily === "object" ? hook.daily : {};
+  const hookEmail = typeof hook.lastEmail === "string" && hook.lastEmail.includes("@") ? hook.lastEmail : null;
+  const baseDaily = Array.isArray(snapshot.agyCli?.dailyActivity30) ? snapshot.agyCli.dailyActivity30 : [];
+  if (baseDaily.length === 0 && Object.keys(hookDaily).length === 0 && !hookEmail) return snapshot;
+
+  const byDate = new Map(baseDaily.map((d) => [d.date, { ...d }]));
+  for (const [date, entry] of Object.entries(hookDaily)) {
+    const tokens = Math.max(0, Math.round(Number(entry?.totalTokens ?? 0)));
+    const existing = byDate.get(date);
+    if (existing) {
+      existing.tokens = Math.max(Number(existing.tokens ?? 0), tokens);
+    } else if (tokens > 0) {
+      byDate.set(date, { date, sessions: 0, bytes: 0, tokens });
+    }
+  }
+  const mergedDaily = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(-30);
+  const totalHookTokens = mergedDaily.reduce((sum, d) => sum + Number(d.tokens ?? 0), 0);
+  const resolvedAccountEmail = hookEmail || snapshot.agyCli?.accountEmail || null;
+
+  return {
+    ...snapshot,
+    familyAccount: expectedAccount || snapshot.antigravity?.accountEmail || resolvedAccountEmail || snapshot.familyAccount || null,
+    agyCli: snapshot.agyCli
+      ? {
+          ...snapshot.agyCli,
+          accountEmail: resolvedAccountEmail,
+          dailyActivity30: mergedDaily,
+        }
+      : snapshot.agyCli,
+    stats: {
+      ...snapshot.stats,
+      agyHookTokens: totalHookTokens,
+    },
+  };
+}
+
+export function parseArgs(argv = process.argv.slice(2), configOverride) {
+  let configPath = defaultAgentConfigPath();
+  let hasExplicitConfig = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === "--config" && argv[i + 1]) {
+      configPath = argv[i + 1];
+      hasExplicitConfig = true;
+    }
+  }
+  const isDemo = argv.includes("--demo");
+  const saved = configOverride ?? (isDemo && !hasExplicitConfig ? {} : loadSavedConfig(configPath));
+  const savedEndpoint = resolveIngestEndpoint(saved.endpoint || saved.server || "");
+  const envEndpoint = resolveIngestEndpoint(process.env.AGY_MONITOR_INGEST_ENDPOINT || process.env.AGY_MONITOR_SERVER || "");
+
+  const opts = {
+    configPath,
+    member: process.env.AGY_MONITOR_MEMBER || saved.member || os.hostname(),
+    account: (process.env.AGY_MONITOR_ACCOUNT || saved.account || "").trim().toLowerCase(),
+    endpoint: envEndpoint || savedEndpoint || "",
+    token: process.env.AGY_MONITOR_TOKEN || saved.token || "",
+    otelFile: process.env.GEMINI_TELEMETRY_OUTFILE || saved.otelFile || "",
+    intervalSec: Number(saved.intervalSec) > 0 ? Math.max(5, Number(saved.intervalSec)) : 30,
+    uiPort: 4318,
+    uiPortExplicit: false,
+    noUi: false,
+    once: false,
+    demo: false,
+    doctor: false,
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--config" && argv[i + 1]) i += 1;
+    else if (arg === "--member" && argv[i + 1]) opts.member = argv[++i];
+    else if (arg === "--account" && argv[i + 1]) opts.account = argv[++i].trim().toLowerCase();
+    else if (arg === "--endpoint" && argv[i + 1]) opts.endpoint = resolveIngestEndpoint(argv[++i]);
+    else if (arg === "--server" && argv[i + 1]) opts.endpoint = resolveIngestEndpoint(argv[++i]);
+    else if (arg === "--token" && argv[i + 1]) opts.token = argv[++i];
+    else if (arg === "--otel-file" && argv[i + 1]) opts.otelFile = argv[++i];
+    else if (arg === "--interval" && argv[i + 1]) opts.intervalSec = Math.max(5, Number(argv[++i]) || 30);
+    else if (arg === "--ui-port" && argv[i + 1]) {
+      const parsed = Number(argv[++i]);
+      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535) {
+        opts.uiPort = parsed;
+        opts.uiPortExplicit = true;
+      }
+    }
+    else if (arg === "--no-ui") opts.noUi = true;
+    else if (arg === "--once") opts.once = true;
+    else if (arg === "--demo") opts.demo = true;
+    else if (arg === "--doctor") opts.doctor = true;
+  }
+  return opts;
+}
+
+export function buildIdempotencyKey(memberName, reportedAtIso, digest) {
+  const bucket = reportedAtIso.slice(0, 16); // minute-level dedup window
+  return createHash("sha256")
+    .update(`${memberName}|${bucket}|${digest}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+export async function collectSample(state, opts) {
+  const nowIso = new Date().toISOString();
+  let antigravity = { status: "not_running", pid: null, port: null, method: null, accountEmail: null, models: [] };
+
+  if (opts.demo) {
+    antigravity = {
+      status: "connected",
+      pid: 48210,
+      port: 49152,
+      method: "DemoMock",
+      accountEmail: opts.account || "member@example.com",
+      models: [
+        { modelId: "gemini-5h", label: "Gemini · 5h", window: "5h", remainingPct: 91.6, usedPct: 8.4, resetAt: new Date(Date.now() + 9_600_000).toISOString() },
+        { modelId: "gemini-weekly", label: "Gemini · 每周", window: "weekly", remainingPct: 84.2, usedPct: 15.8, resetAt: new Date(Date.now() + 5 * 86_400_000).toISOString() },
+        { modelId: "3p-5h", label: "Claude/GPT · 5h", window: "5h", remainingPct: 96.5, usedPct: 3.5, resetAt: new Date(Date.now() + 11_200_000).toISOString() },
+        { modelId: "3p-weekly", label: "Claude/GPT · 每周", window: "weekly", remainingPct: 92.0, usedPct: 8.0, resetAt: new Date(Date.now() + 5 * 86_400_000).toISOString() },
+      ],
+    };
+  } else {
+    const procs = await discoverAntigravityProcesses();
+    for (const proc of procs) {
+      const result = await queryAntigravityQuota(proc);
+      if (result.status === "connected") {
+        // Skip unrelated non-family IDE sessions when --account is specified
+        if (opts.account && result.accountEmail && result.accountEmail !== opts.account) {
+          continue;
+        }
+        antigravity = result;
+        break;
+      }
+      if (antigravity.status === "not_running") antigravity = result;
+    }
+  }
+
+  const delta = computePoolDelta(state.prevModels, antigravity.models);
+  if (antigravity.models.length > 0) {
+    state.prevModels = antigravity.models;
+    const avg = Number((antigravity.models.reduce((s, m) => s + m.remainingPct, 0) / antigravity.models.length).toFixed(1));
+    state.historyPct.push(avg);
+    if (state.historyPct.length > 24) state.historyPct.shift();
+    if (delta.dropPct > 0) state.stats.localDropEvents += 1;
+  }
+
+  const otel = await readGeminiTelemetryDelta(opts.otelFile, state.otelOffset);
+  state.otelOffset = otel.nextOffset;
+  state.stats.geminiRequests += otel.requestCount;
+  state.stats.geminiTokens += otel.totalTokens;
+
+  const shouldRefreshAgyQuota = !opts.demo
+    && (!state.lastAgyQuotaAt || Date.now() - state.lastAgyQuotaAt >= 60_000);
+
+  const agyPaths = opts.agyPaths || defaultAgyStatePaths();
+  const [agyProcs, agyActivity, agyQuotaResult, transcriptTokens] = await Promise.all([
+    opts.demo ? Promise.resolve([{ pid: 17427, command: "agy" }]) : discoverAgyCliProcesses(),
+    probeAgyCliActivity(agyPaths, state.agyFileSizes),
+    shouldRefreshAgyQuota ? queryAgyCliUsage(opts.agyBinaries) : Promise.resolve(state.agyQuota),
+    opts.demo
+      ? Promise.resolve({ daily: {}, totalTokens: 0, freshTokens: 0, cacheReadTokens: 0, fileCount: 0, nextCache: state.transcriptCache || new Map() })
+      : probeAgyTranscriptTokens(agyPaths, state.transcriptCache),
+  ]);
+  if (shouldRefreshAgyQuota) {
+    state.lastAgyQuotaAt = Date.now();
+    if (agyQuotaResult) state.agyQuota = agyQuotaResult;
+  }
+
+  state.agyFileSizes = agyActivity.nextSizes;
+  state.transcriptCache = transcriptTokens.nextCache;
+  state.stats.agyTurns += agyActivity.turnsDelta;
+  state.stats.agyBytes += agyActivity.bytesDelta;
+
+  const agyQuota = state.agyQuota || { status: "unavailable", binary: null, buckets: [] };
+  const effectiveModels = antigravity.models.length > 0 ? antigravity.models : agyQuota.buckets;
+  const effectiveDelta = antigravity.models.length > 0 ? delta : computePoolDelta(state.prevAgyModels, agyQuota.buckets);
+  if (agyQuota.buckets.length > 0) {
+    state.prevAgyModels = agyQuota.buckets;
+    if (antigravity.models.length === 0 && effectiveDelta.dropPct > 0) {
+      state.stats.localDropEvents += 1;
+    }
+  }
+
+  const telemetryPath = join(dirname(opts.configPath || defaultAgentConfigPath()), "agy-telemetry.json");
+  const hookState = opts.demo ? { daily: {}, lastEmail: null } : loadHookTelemetry(telemetryPath);
+  const hookDaily = hookState.daily && typeof hookState.daily === "object" ? hookState.daily : {};
+  const hookEmail = typeof hookState.lastEmail === "string" && hookState.lastEmail.includes("@") ? hookState.lastEmail : null;
+  const detectedActiveEmail = antigravity.accountEmail || hookEmail || agyQuota.accountEmail || null;
+  const skipTranscriptForForeignAccount = Boolean(opts.account && detectedActiveEmail && detectedActiveEmail !== opts.account);
+  const transcriptDaily = skipTranscriptForForeignAccount ? {} : (transcriptTokens.daily || {});
+
+  const demoTokenSeries = [42_000_000, 118_500_000, 64_200_000, 95_800_000, 38_400_000, 146_000_000, 182_300_000];
+  const dailyWithTokens = agyActivity.dailyActivity30.map((d, idx, arr) => {
+    if (opts.demo) {
+      const fromEnd = arr.length - 1 - idx;
+      const demoIdx = demoTokenSeries.length - 1 - fromEnd;
+      const tokens = demoIdx >= 0 ? demoTokenSeries[demoIdx] : 0;
+      const sessions = demoIdx >= 0 ? [8, 22, 14, 19, 9, 27, 31][demoIdx] : 0;
+      return { ...d, sessions, tokens };
+    }
+    return {
+      ...d,
+      tokens: Math.max(
+        Number(transcriptDaily[d.date]?.totalTokens ?? 0),
+        Number(hookDaily[d.date]?.totalTokens ?? 0),
+      ),
+    };
+  });
+  const totalHookTokens = dailyWithTokens.reduce((sum, d) => sum + d.tokens, 0);
+
+  const agyCli = {
+    status: agyProcs.length > 0 ? "running" : agyQuota.status === "connected" || agyActivity.totalSessions > 0 ? "idle" : "not_found",
+    pids: agyProcs.map((p) => p.pid),
+    quotaStatus: agyQuota.status,
+    quotaSource: agyQuota.binary ? "agy usage --json" : null,
+    accountEmail: hookEmail || agyQuota.accountEmail || null,
+    quotas: agyQuota.buckets,
+    totalSessions: agyActivity.totalSessions,
+    activeSessionsToday: agyActivity.activeSessionsToday,
+    lastActivityAt: agyActivity.lastActivityAt,
+    dailyActivity30: dailyWithTokens,
+  };
+
+  const snapshot = {
+    memberName: opts.member,
+    familyAccount: opts.account || antigravity.accountEmail || agyCli.accountEmail || null,
+    platform: `${process.platform}/${process.arch}`,
+    updatedAt: nowIso,
+    endpoint: opts.endpoint || null,
+    geminiTelemetryPath: opts.otelFile || null,
+    antigravity,
+    agyCli,
+    delta: effectiveDelta,
+    stats: {
+      ...state.stats,
+      agyHookTokens: totalHookTokens,
+      freshTokens: skipTranscriptForForeignAccount ? 0 : transcriptTokens.freshTokens,
+      cacheReadTokens: skipTranscriptForForeignAccount ? 0 : transcriptTokens.cacheReadTokens,
+    },
+    historyPct: [...state.historyPct],
+    sync: state.sync ? { ...state.sync } : { status: "local_only", lastSuccessAt: null, lastError: null },
+  };
+
+  if (!opts.demo && opts.endpoint && opts.token) {
+    const syncResult = await pushRemoteSnapshot(opts.endpoint, opts.token, snapshot, {
+      agyTurnsDelta: agyActivity.turnsDelta,
+      agyBytesDelta: agyActivity.bytesDelta,
+      geminiRequestsDelta: otel.requestCount,
+      geminiTokensDelta: otel.totalTokens,
+      hookTokensTotal: totalHookTokens,
+      effectiveModels,
+    });
+    state.sync = syncResult;
+    snapshot.sync = { ...syncResult };
+  }
+
+  state.latest = snapshot;
+  return snapshot;
+}
+
+async function pushRemoteSnapshot(endpoint, token, snapshot, intervalDelta) {
+  const models = intervalDelta.effectiveModels ?? snapshot.antigravity.models;
+  const modelsDigest = models.map((m) => `${m.modelId}:${m.remainingPct}`).join(",");
+  const agyDigest = `${snapshot.agyCli.status}:${snapshot.agyCli.activeSessionsToday}:${intervalDelta.agyTurnsDelta}:${intervalDelta.hookTokensTotal ?? 0}`;
+  const otelDigest = `${intervalDelta.geminiRequestsDelta}:${intervalDelta.geminiTokensDelta}`;
+  const payload = {
+    memberName: snapshot.memberName,
+    familyAccount: snapshot.familyAccount,
+    platform: snapshot.platform,
+    reportedAt: snapshot.updatedAt,
+    idempotencyKey: buildIdempotencyKey(snapshot.memberName, snapshot.updatedAt, `${modelsDigest}|${agyDigest}|${otelDigest}`),
+    antigravity: {
+      status: snapshot.antigravity.status,
+      accountEmail: snapshot.antigravity.accountEmail,
+      models: snapshot.antigravity.models,
+    },
+    agyCli: {
+      status: snapshot.agyCli.status,
+      quotaStatus: snapshot.agyCli.quotaStatus,
+      accountEmail: snapshot.agyCli.accountEmail,
+      quotas: snapshot.agyCli.quotas,
+      activeSessionsToday: snapshot.agyCli.activeSessionsToday,
+      totalSessions: snapshot.agyCli.totalSessions,
+      lastActivityAt: snapshot.agyCli.lastActivityAt,
+      dailyActivity30: snapshot.agyCli.dailyActivity30,
+    },
+    delta: {
+      poolDropPct: snapshot.delta.dropPct,
+      agyTurns: intervalDelta.agyTurnsDelta,
+      agyBytes: intervalDelta.agyBytesDelta,
+      geminiRequests: intervalDelta.geminiRequestsDelta,
+      geminiTokens: intervalDelta.geminiTokensDelta,
+    },
+  };
+
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      const msg = `HTTP ${res.status}`;
+      console.warn(`[agy-monitor] Remote ingest returned ${msg}`);
+      return { status: "error", lastSuccessAt: null, lastError: msg };
+    }
+    return { status: "ok", lastSuccessAt: new Date().toISOString(), lastError: null };
+  } catch (err) {
+    console.warn(`[agy-monitor] Remote ingest unreachable: ${err.message}`);
+    return { status: "error", lastSuccessAt: null, lastError: err.message };
+  }
+}
+
+export async function startUiServer(state, port, allowEphemeralFallback = false, onUninstall, onUpgrade, versionOpts = {}) {
+  const html = await readFile(join(__dirname, "dashboard.html"), "utf8");
+  const startedAt = state.startedAt || new Date().toISOString();
+  const currentVersion = versionOpts.currentVersion || readLocalVersion();
+  const checkVersionFn = versionOpts.checkVersionFn
+    || (() => checkRemoteVersion({ currentVersion, serverOrigin: state.serverOrigin || "" }));
+  let versionInfo = { current: currentVersion, latest: null, updateAvailable: false, source: null, checkedAt: null };
+  let lastVersionCheckMs = 0;
+  let versionCheckInflight = null;
+  const refreshVersion = (force = false) => {
+    const now = Date.now();
+    const minInterval = force ? VERSION_FORCE_MIN_INTERVAL_MS : VERSION_CACHE_TTL_MS;
+    if (lastVersionCheckMs > 0 && now - lastVersionCheckMs < minInterval) {
+      return Promise.resolve(versionInfo);
+    }
+    if (!versionCheckInflight) {
+      versionCheckInflight = Promise.resolve(checkVersionFn())
+        .then((res) => {
+          if (res && typeof res === "object") versionInfo = { ...versionInfo, ...res, current: currentVersion };
+          lastVersionCheckMs = Date.now();
+          return versionInfo;
+        })
+        .catch(() => versionInfo)
+        .finally(() => {
+          versionCheckInflight = null;
+        });
+    }
+    return versionCheckInflight;
+  };
+  if (!versionOpts.skipInitialCheck) {
+    void refreshVersion(false);
+  }
+  let upgrading = false;
+  const isValidLocalMutation = (req) => {
+    const origin = req.headers.origin;
+    const host = req.headers.host;
+    const localHeader = req.headers["x-agy-local"];
+    return Boolean(localHeader === "1" && origin && host && isAllowedLoopbackHost(host) && origin === `http://${host}`);
+  };
+  const createAppServer = () => createServer((req, res) => {
+    if (!isAllowedLoopbackHost(req.headers.host)) {
+      res.writeHead(403, { ...SECURITY_HEADERS, "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: false, error: "Forbidden host" }));
+      return;
+    }
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    if (req.method === "GET" && url.pathname === "/api/local-status") {
+      const forceCheck = url.searchParams.get("checkUpdate") === "1";
+      const respond = (ver) => {
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+        });
+        const liveSnapshot = overlayLiveHookTelemetry(state.latest, state.telemetryPath, state.account);
+        res.end(JSON.stringify({ startedAt, version: ver, ...liveSnapshot }));
+      };
+      if (forceCheck) {
+        void refreshVersion(true).then(respond);
+      } else {
+        void refreshVersion(false);
+        respond(versionInfo);
+      }
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/upgrade") {
+      if (!isValidLocalMutation(req)) {
+        res.writeHead(403, { ...SECURITY_HEADERS, "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
+        return;
+      }
+      if (upgrading) {
+        res.writeHead(409, { ...SECURITY_HEADERS, "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "正在更新中，请稍候" }));
+        return;
+      }
+      if (typeof onUpgrade !== "function") {
+        res.writeHead(501, { ...SECURITY_HEADERS, "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "当前模式不支持一键更新" }));
+        return;
+      }
+      upgrading = true;
+      Promise.resolve(onUpgrade())
+        .then((result) => {
+          res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+          });
+          const { afterResponse, ...publicResult } = result || {};
+          res.end(JSON.stringify({ ok: true, ...publicResult }));
+          if (typeof afterResponse === "function") {
+            setTimeout(() => {
+              void afterResponse();
+            }, 150);
+          } else {
+            upgrading = false;
+          }
+        })
+        .catch((err) => {
+          upgrading = false;
+          res.writeHead(500, { ...SECURITY_HEADERS, "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ ok: false, error: err?.message || "更新失败" }));
+        });
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/uninstall") {
+      if (!isValidLocalMutation(req)) {
+        res.writeHead(403, { ...SECURITY_HEADERS, "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
+        return;
+      }
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(JSON.stringify({ ok: true }));
+      if (typeof onUninstall === "function") {
+        setTimeout(() => {
+          void onUninstall();
+        }, 80);
+      }
+      return;
+    }
+    if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(html);
+      return;
+    }
+    res.writeHead(404, { ...SECURITY_HEADERS, "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Not Found");
+  });
+
+  const listenOnPort = (targetPort) => new Promise((resolve, reject) => {
+    const srv = createAppServer();
+    srv.once("error", reject);
+    srv.listen(targetPort, "127.0.0.1", () => {
+      srv.removeListener("error", reject);
+      resolve(srv);
+    });
+  });
+
+  try {
+    return await listenOnPort(port);
+  } catch (err) {
+    if (allowEphemeralFallback && err?.code === "EADDRINUSE" && port !== 0) {
+      console.warn(`[agy-monitor] 端口 ${port} 已被占用，自动切换至空闲端口继续运行`);
+      return await listenOnPort(0);
+    }
+    throw err;
+  }
+}
+
+async function runDoctor(opts) {
+  const major = Number(process.versions.node.split(".")[0]);
+  const paths = defaultAgyStatePaths();
+  const dirChecks = await Promise.all(paths.conversationDirs.map(async (dir) => {
+    try {
+      await access(dir);
+      return { dir, exists: true };
+    } catch {
+      return { dir, exists: false };
+    }
+  }));
+
+  const [agProcs, agyProcs, agyActivity, agyQuota] = await Promise.all([
+    discoverAntigravityProcesses(),
+    discoverAgyCliProcesses(),
+    probeAgyCliActivity(paths, new Map()),
+    queryAgyCliUsage(),
+  ]);
+
+  const report = {
+    nodeVersion: process.versions.node,
+    nodeSupported: major >= 20,
+    platform: `${process.platform}/${process.arch}`,
+    familyAccount: opts.account || null,
+    agyCliProcesses: agyProcs.map((p) => p.pid),
+    agyCliQuotaStatus: agyQuota.status,
+    agyCliBinary: agyQuota.binary,
+    agyCliQuotaError: agyQuota.error ?? null,
+    agyCliQuotas: agyQuota.buckets,
+    agyConversationDirs: dirChecks,
+    agyTotalSessions: agyActivity.totalSessions,
+    agyActiveToday: agyActivity.activeSessionsToday,
+    agyLastActivityAt: agyActivity.lastActivityAt,
+    antigravityIdeProcesses: agProcs.map((p) => ({ pid: p.pid, ports: p.ports })),
+    geminiOtelConfigured: Boolean(opts.otelFile),
+    remoteConfigured: Boolean(opts.endpoint && opts.token),
+  };
+  console.log(JSON.stringify(report, null, 2));
+}
+
+async function main() {
+  const major = Number(process.versions.node.split(".")[0]);
+  if (major < 20) {
+    console.error(`[agy-monitor] 需要 Node.js >= 20（当前 ${process.versions.node}），推荐 Node.js 22/24`);
+    process.exit(1);
+  }
+
+  const opts = parseArgs();
+  if (opts.doctor) {
+    await runDoctor(opts);
+    return;
+  }
+
+  const state = {
+    prevModels: [],
+    prevAgyModels: [],
+    agyQuota: null,
+    lastAgyQuotaAt: 0,
+    otelOffset: 0,
+    agyFileSizes: new Map(),
+    transcriptCache: new Map(),
+    historyPct: [],
+    stats: { localDropEvents: 0, agyTurns: 0, agyBytes: 0, geminiRequests: 0, geminiTokens: 0 },
+    sync: opts.endpoint && opts.token
+      ? { status: "pending", lastSuccessAt: null, lastError: null }
+      : { status: "local_only", lastSuccessAt: null, lastError: null },
+    latest: null,
+    startedAt: new Date().toISOString(),
+    serverOrigin: opts.endpoint ? (() => { try { return new URL(opts.endpoint).origin; } catch { return ""; } })() : "",
+    telemetryPath: join(dirname(opts.configPath), "agy-telemetry.json"),
+    account: opts.account || "",
+  };
+
+  await collectSample(state, opts);
+
+  if (opts.once) {
+    console.log(JSON.stringify(state.latest, null, 2));
+    return;
+  }
+
+  let server = null;
+  let timer = null;
+  const shutdown = () => {
+    if (timer) clearInterval(timer);
+    if (server) server.close(() => process.exit(0));
+    else process.exit(0);
+  };
+
+  if (!opts.noUi) {
+    const installDir = dirname(opts.configPath);
+    server = await startUiServer(
+      state,
+      opts.uiPort,
+      !opts.uiPortExplicit,
+      async () => {
+        await runUninstaller(installDir, { fromSelf: true });
+        shutdown();
+      },
+      async () => {
+        const res = await runSelfUpgrade(installDir);
+        return {
+          source: res.source,
+          updatedCommits: res.updatedCommits,
+          restarting: true,
+          afterResponse: async () => {
+            if (timer) clearInterval(timer);
+            await scheduleAgentRestart(installDir);
+          },
+        };
+      },
+    );
+    const addr = server.address();
+    const activePort = typeof addr === "object" && addr ? addr.port : opts.uiPort;
+    console.log(`[agy-monitor] 本机看板已启动: http://127.0.0.1:${activePort}`);
+  }
+  console.log(
+    `[agy-monitor] 设备 "${opts.member}" 守护运行中 · 每 ${opts.intervalSec}s 采样一次`
+    + (opts.endpoint ? ` · 上报至 ${opts.endpoint}` : " · 仅本机模式"),
+  );
+
+  timer = setInterval(() => {
+    collectSample(state, opts).catch((err) => {
+      console.warn(`[agy-monitor] Probe error: ${err.message}`);
+    });
+  }, opts.intervalSec * 1000);
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    const self = realpathSync(fileURLToPath(import.meta.url));
+    const entry = realpathSync(resolve(process.argv[1]));
+    return process.platform === "win32" ? self.toLowerCase() === entry.toLowerCase() : self === entry;
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  main().catch((err) => {
+    console.error(`[agy-monitor] Fatal: ${err.message}`);
+    process.exit(1);
+  });
+}

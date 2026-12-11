@@ -1,0 +1,806 @@
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { mkdtemp, readFile, writeFile, appendFile, rm, access } from "node:fs/promises";
+import os from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  buildAgyUsageExecSpec,
+  computePoolDelta,
+  normalizeAgyUsagePayload,
+  normalizeQuotaResponse,
+  parseAgyCliLine,
+  parseAgyUsageStdout,
+  parseListeningPorts,
+  parseProcessLine,
+  probeAgyCliActivity,
+  probeAgyTranscriptTokens,
+  readGeminiTelemetryDelta,
+} from "./probe.mjs";
+import { buildIdempotencyKey, checkRemoteVersion, collectSample, compareSemver, isAllowedLoopbackHost, overlayLiveHookTelemetry, parseArgs, readLocalVersion, resolveIngestEndpoint, startUiServer } from "./agent.mjs";
+import { assertSafeInstallDir, buildLaunchdPlist, buildWindowsVbs, configureAgyStatuslineHook, decodePairingCode, encodePairingCode, isValidPairingCodeFormat, normalizePairingCode, resolveServerOrigin, restoreAgyStatuslineHook, runInstaller, runSelfUpgrade, syncRepoBeforeInstall } from "./install.mjs";
+import { isSafeUpstreamFile, recordStatuslinePayload } from "./statusline-hook.mjs";
+
+test("parseProcessLine extracts pid, csrf_token and hinted port", () => {
+  const line = "48210 /Applications/Antigravity.app/Contents/Resources/language_server_macos --https_server_port 51234 --csrf_token tok_abc123_xyz";
+  assert.deepEqual(parseProcessLine(line), {
+    pid: 48210,
+    csrfToken: "tok_abc123_xyz",
+    hintedPort: 51234,
+  });
+  assert.equal(parseProcessLine("123 node index.js"), null);
+});
+
+test("parseListeningPorts parses lsof loopback sockets", () => {
+  const lsof = [
+    "COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME",
+    "language_ 482 mac   12u  IPv4 0x1234      0t0  TCP 127.0.0.1:51900 (LISTEN)",
+    "language_ 482 mac   13u  IPv6 0x1235      0t0  TCP [::1]:51901 (LISTEN)",
+  ].join("\n");
+  assert.deepEqual(parseListeningPorts(lsof), [51900, 51901]);
+});
+
+test("normalizeQuotaResponse maps fraction and percentage consistently", () => {
+  const models = normalizeQuotaResponse({
+    userStatus: {
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          { label: "Gemini 2.5 Pro", modelOrAlias: { model: "gemini-2.5-pro" }, quotaInfo: { remainingFraction: 0.684, resetTime: "2026-12-10T18:00:00Z" } },
+          { label: "Claude Sonnet 4.5", modelOrAlias: { model: "claude-sonnet-4.5" }, quotaInfo: { remainingFraction: 64, resetTime: "2026-12-10T18:00:00Z" } },
+        ],
+      },
+    },
+  });
+  assert.deepEqual(models, [
+    { modelId: "gemini-2.5-pro", label: "Gemini 2.5 Pro", remainingPct: 68.4, resetAt: "2026-12-10T18:00:00Z" },
+    { modelId: "claude-sonnet-4.5", label: "Claude Sonnet 4.5", remainingPct: 64, resetAt: "2026-12-10T18:00:00Z" },
+  ]);
+});
+
+test("computePoolDelta distinguishes consumption drops from window resets", () => {
+  const prev = [
+    { label: "Gemini 2.5 Pro", remainingPct: 72.0 },
+    { label: "Claude Sonnet 4.5", remainingPct: 68.0 },
+  ];
+  const currDrop = [
+    { label: "Gemini 2.5 Pro", remainingPct: 70.5 },
+    { label: "Claude Sonnet 4.5", remainingPct: 68.0 },
+  ];
+  assert.deepEqual(computePoolDelta(prev, currDrop), { dropPct: 1.5, affectedModels: 1, resetDetected: false });
+
+  const currReset = [
+    { label: "Gemini 2.5 Pro", remainingPct: 100 },
+    { label: "Claude Sonnet 4.5", remainingPct: 100 },
+  ];
+  assert.deepEqual(computePoolDelta(prev, currReset), { dropPct: 0, affectedModels: 0, resetDetected: true });
+});
+
+test("readGeminiTelemetryDelta reads incremental JSONL records without double-counting", async () => {
+  const dir = await mkdtemp(join(os.tmpdir(), "agy-mon-otel-"));
+  const file = join(dir, "otel.jsonl");
+  try {
+    await writeFile(file, [
+      JSON.stringify({ name: "gemini_cli.api_response", attributes: { model: "gemini-2.5-pro", total_tokens: 1200 } }),
+      JSON.stringify({ name: "gemini_cli.startup", attributes: {} }),
+    ].join("\n") + "\n", "utf8");
+
+    const first = await readGeminiTelemetryDelta(file, 0);
+    assert.equal(first.requestCount, 1);
+    assert.equal(first.totalTokens, 1200);
+
+    await appendFile(file, JSON.stringify({ name: "gemini_cli.api_response", attributes: { model: "gemini-2.5-flash", total_tokens: 450 } }) + "\n", "utf8");
+    const second = await readGeminiTelemetryDelta(file, first.nextOffset);
+    assert.equal(second.requestCount, 1);
+    assert.equal(second.totalTokens, 450);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseAgyCliLine matches agy CLI binary including spaced paths and ignores self", () => {
+  assert.deepEqual(parseAgyCliLine("17427 /Users/alice/.local/bin/agy acp"), {
+    pid: 17427,
+    command: "/Users/alice/.local/bin/agy acp",
+  });
+  assert.deepEqual(parseAgyCliLine("18001 /Users/John Doe/.local/bin/agy --continue"), {
+    pid: 18001,
+    command: "/Users/John Doe/.local/bin/agy --continue",
+  });
+  assert.deepEqual(parseAgyCliLine('19002 "C:\\Program Files\\Antigravity\\agy.exe" -i'), {
+    pid: 19002,
+    command: '"C:\\Program Files\\Antigravity\\agy.exe" -i',
+  });
+  assert.equal(parseAgyCliLine("999 node tools/family-quota-agent/agent.mjs --agy"), null);
+  assert.equal(parseAgyCliLine("17426 /Applications/Orca.app/Contents/MacOS/orca-provider-exec /Users/alice/.local/bin/agy"), null);
+});
+
+test("normalizeAgyUsagePayload parses official agy usage --json groups in canonical order", () => {
+  const buckets = normalizeAgyUsagePayload({
+    status: "SUCCESS",
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [
+              { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.996, reset_time: "2026-12-17T14:30:17Z" },
+              { id: "gemini-5h", window: "5h", remaining_fraction: 0.985, reset_time: "2026-12-10T19:30:17Z" },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            buckets: [
+              { id: "3p-weekly", window: "weekly", remaining_fraction: 1 },
+              { id: "3p-5h", window: "5h", remaining_fraction: 1 },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  assert.deepEqual(buckets.map((b) => [b.label, b.usedPct, b.remainingPct]), [
+    ["Gemini · 5h", 1.5, 98.5],
+    ["Gemini · 每周", 0.4, 99.6],
+    ["Claude/GPT · 5h", 0, 100],
+    ["Claude/GPT · 每周", 0, 100],
+  ]);
+});
+
+test("buildAgyUsageExecSpec routes Windows .cmd shims through cmd.exe", () => {
+  assert.deepEqual(buildAgyUsageExecSpec("C:\\Users\\a\\AppData\\Roaming\\npm\\agy.cmd", "win32"), {
+    command: "cmd.exe",
+    args: ["/d", "/s", "/c", "C:\\Users\\a\\AppData\\Roaming\\npm\\agy.cmd", "usage", "--json"],
+  });
+  assert.deepEqual(buildAgyUsageExecSpec("C:\\Users\\a\\.local\\bin\\agy.exe", "win32"), {
+    command: "C:\\Users\\a\\.local\\bin\\agy.exe",
+    args: ["usage", "--json"],
+  });
+  assert.deepEqual(buildAgyUsageExecSpec("/Users/alice/.local/bin/agy", "darwin"), {
+    command: "/Users/alice/.local/bin/agy",
+    args: ["usage", "--json"],
+  });
+});
+
+test("parseAgyUsageStdout ignores preamble warnings before JSON output", () => {
+  const raw = "Update available: 1.2.3\n{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[]}}}\n";
+  const parsed = parseAgyUsageStdout(raw);
+  assert.equal(parsed?.status, "SUCCESS");
+  assert.equal(parsed?.command?.name, "usage");
+});
+
+test("parseArgs supports --ui-port 0 and normalizes --account", () => {
+  const opts = parseArgs(["--ui-port", "0", "--account", "MEMBER@EXAMPLE.COM", "--doctor"]);
+  assert.equal(opts.uiPort, 0);
+  assert.equal(opts.account, "member@example.com");
+  assert.equal(opts.doctor, true);
+});
+
+test("probeAgyCliActivity deduplicates mirrored session files across dirs", async () => {
+  const dir = await mkdtemp(join(os.tmpdir(), "agy-mon-dedup-"));
+  const d1 = join(dir, "cli", "conversations");
+  const d2 = join(dir, "ide", "conversations");
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(d1, { recursive: true });
+  await mkdir(d2, { recursive: true });
+  try {
+    await writeFile(join(d1, "same.pb"), Buffer.alloc(500));
+    await writeFile(join(d2, "same.pb"), Buffer.alloc(500));
+    const res = await probeAgyCliActivity({ conversationDirs: [d1, d2] }, new Map());
+    assert.equal(res.totalSessions, 1);
+    assert.equal(res.activeSessionsToday, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("startUiServer falls back cleanly when default port is already in use", async () => {
+  const state = { latest: { memberName: "test" } };
+  const s1 = await startUiServer(state, 0, false);
+  const busyPort = s1.address().port;
+  const s2 = await startUiServer(state, busyPort, true);
+  try {
+    assert.notEqual(s2.address().port, busyPort);
+  } finally {
+    await new Promise((r) => s1.close(r));
+    await new Promise((r) => s2.close(r));
+  }
+});
+
+test("probeAgyCliActivity tracks metadata size deltas without reading file contents", async () => {
+  const dir = await mkdtemp(join(os.tmpdir(), "agy-mon-act-"));
+  const convDir = join(dir, "conversations");
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(convDir, { recursive: true });
+  const file = join(convDir, "session-1.pb");
+  try {
+    await writeFile(file, Buffer.alloc(400));
+    const first = await probeAgyCliActivity({ conversationDirs: [convDir] }, new Map());
+    assert.equal(first.totalSessions, 1);
+    assert.equal(first.activeSessionsToday, 1);
+    assert.equal(first.turnsDelta, 0);
+    assert.equal(first.dailyActivity30.length, 30);
+    assert.equal(first.dailyActivity30[29].sessions, 1);
+    assert.equal(first.dailyActivity30[29].bytes, 400);
+
+    await appendFile(file, Buffer.alloc(600));
+    const second = await probeAgyCliActivity({ conversationDirs: [convDir] }, first.nextSizes);
+    assert.equal(second.bytesDelta, 600);
+    assert.equal(second.turnsDelta, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("local dashboard server serves HTML and live snapshot JSON", async () => {
+  const opts = parseArgs(["--demo", "--member", "测试成员", "--ui-port", "0"], {});
+  opts.endpoint = "http://127.0.0.1:9/never-call";
+  opts.token = "fqa_never_send_in_demo_mode_1234567890";
+  const state = {
+    prevModels: [],
+    otelOffset: 0,
+    agyFileSizes: new Map(),
+    historyPct: [],
+    stats: { localDropEvents: 0, agyTurns: 0, agyBytes: 0, geminiRequests: 0, geminiTokens: 0 },
+    latest: null,
+  };
+  await collectSample(state, opts);
+  let uninstalled = false;
+  const server = await startUiServer(state, 0, false, async () => { uninstalled = true; });
+  try {
+    const { port } = server.address();
+    const htmlRes = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    assert.match(html, /Google AI Ultra 20× 本机配额与同步状态/);
+
+    const jsonRes = await fetch(`http://127.0.0.1:${port}/api/local-status`);
+    assert.equal(jsonRes.status, 200);
+    const json = await jsonRes.json();
+    assert.equal(json.memberName, "测试成员");
+    assert.equal(json.antigravity.models.length, 4);
+    assert.equal(json.sync.status, "local_only");
+    assert.equal(buildIdempotencyKey("a", "2026-12-10T12:00:01Z", "x"), buildIdempotencyKey("a", "2026-12-10T12:00:59Z", "x"));
+
+    const badUninstall = await fetch(`http://127.0.0.1:${port}/api/uninstall`, { method: "POST" });
+    assert.equal(badUninstall.status, 403);
+    assert.equal(uninstalled, false);
+
+    const okUninstall = await fetch(`http://127.0.0.1:${port}/api/uninstall`, {
+      method: "POST",
+      headers: { Origin: `http://127.0.0.1:${port}`, "X-Agy-Local": "1" },
+    });
+    assert.equal(okUninstall.status, 200);
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(uninstalled, true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("parseArgs loads saved config.json defaults and resolves --server endpoint", async () => {
+  const dir = await mkdtemp(join(os.tmpdir(), "agy-mon-cfg-"));
+  const cfgPath = join(dir, "config.json");
+  try {
+    await writeFile(cfgPath, JSON.stringify({
+      server: "https://dashboard.example.com/",
+      token: "fqa_saved_token",
+      member: "Saved Member",
+      account: "user@example.com",
+    }));
+    const opts = parseArgs(["--config", cfgPath]);
+    assert.equal(opts.endpoint, "https://dashboard.example.com/api/family-usage/ingest");
+    assert.equal(opts.token, "fqa_saved_token");
+    assert.equal(opts.member, "Saved Member");
+    assert.equal(opts.account, "user@example.com");
+
+    const overridden = parseArgs(["--config", cfgPath, "--server", "https://staging.example", "--member", "Override"]);
+    assert.equal(overridden.endpoint, "https://staging.example/api/family-usage/ingest");
+    assert.equal(overridden.member, "Override");
+    assert.equal(resolveIngestEndpoint("https://dashboard.example.com/api/family-usage/ingest/"), "https://dashboard.example.com/api/family-usage/ingest");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("install.mjs decodes self-contained agp_ pairing codes, supports blank-Enter local mode, and renders autostart descriptors", async () => {
+  const plist = buildLaunchdPlist({
+    nodePath: "/opt/homebrew/bin/node",
+    agentPath: "/Users/alice/.agy-ultra-monitor/agent.mjs",
+    logPath: "/Users/alice/.agy-ultra-monitor/agent.log",
+    pathEnv: "/opt/homebrew/bin:/usr/bin",
+  });
+  assert.match(plist, /<string>\/opt\/homebrew\/bin\/node<\/string>/);
+  assert.match(plist, /com\.agy-ultra-monitor\.agent/);
+
+  const vbs = buildWindowsVbs("C:\\Program Files\\nodejs\\node.exe", "C:\\Users\\Alice\\.agy-ultra-monitor\\agent.mjs");
+  assert.match(vbs, /WScript\.Shell/);
+  assert.match(vbs, /agent\.mjs/);
+
+  let seenAuth = "";
+  let seenBody = null;
+  const mockServer = createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/api/family-usage/enroll") {
+      seenAuth = req.headers.authorization || "";
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        seenBody = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          member: { id: "m1", remark: "al*** · Laptop", accountEmailMasked: "al***@example.com", channel: "agy" },
+          token: "fqa_zero_touch_enrolled_token_1234567890",
+          reused: false,
+        }));
+      });
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((r) => mockServer.listen(0, "127.0.0.1", r));
+  const installDir = await mkdtemp(join(os.tmpdir(), "agy-mon-install-"));
+  try {
+    const { port } = mockServer.address();
+    const rawKey = "famj_group_secret_123456789012345678901234";
+    const bundledCode = encodePairingCode(`http://127.0.0.1:${port}`, rawKey);
+    assert.ok(bundledCode.startsWith("agp_"));
+    assert.equal(isValidPairingCodeFormat(bundledCode), true);
+    assert.deepEqual(decodePairingCode(bundledCode), {
+      server: `http://127.0.0.1:${port}`,
+      joinToken: rawKey,
+      format: "bundled",
+    });
+
+    // Self-contained pairing code works with ZERO --server argument
+    const res = await runInstaller({
+      server: "",
+      joinToken: bundledCode,
+      memberToken: "",
+      member: "Laptop",
+      account: "alice@example.com",
+      dir: installDir,
+      noAutostart: true,
+      forceDownload: false,
+    });
+    assert.equal(seenAuth, `Bearer ${rawKey}`);
+    assert.equal(seenBody.accountEmail, "alice@example.com");
+    assert.equal(res.remark, "al*** · Laptop");
+    assert.equal(res.server, `http://127.0.0.1:${port}`);
+
+    const written = JSON.parse(await readFile(join(installDir, "config.json"), "utf8"));
+    assert.equal(written.token, "fqa_zero_touch_enrolled_token_1234567890");
+    assert.equal(written.endpoint, `http://127.0.0.1:${port}/api/family-usage/ingest`);
+    await access(join(installDir, "install.mjs"));
+
+    // Interactive pairing prompt strips wrapping quotes and whitespace, no --server needed
+    assert.equal(normalizePairingCode('  "agp_abc_123"  '), "agp_abc_123");
+    seenAuth = "";
+    const promptedDir = await mkdtemp(join(os.tmpdir(), "agy-mon-prompt-"));
+    try {
+      await runInstaller(
+        {
+          server: "",
+          joinToken: "",
+          memberToken: "",
+          member: "Prompted",
+          account: "alice@example.com",
+          dir: promptedDir,
+          noAutostart: true,
+          forceDownload: false,
+        },
+        { promptFn: async () => `  "${bundledCode}" ` },
+      );
+      assert.equal(seenAuth, `Bearer ${rawKey}`);
+    } finally {
+      await rm(promptedDir, { recursive: true, force: true });
+    }
+
+    // In-place upgrade reuses existing config.json without re-enrolling or prompting (even with server="")
+    seenAuth = "";
+    let promptedOnUpgrade = false;
+    const upgraded = await runInstaller(
+      {
+        server: "",
+        joinToken: "",
+        memberToken: "",
+        dir: installDir,
+        noAutostart: true,
+      },
+      { promptFn: async () => { promptedOnUpgrade = true; return ""; } },
+    );
+    assert.equal(upgraded.upgraded, true);
+    assert.equal(upgraded.server, `http://127.0.0.1:${port}`);
+    assert.equal(promptedOnUpgrade, false);
+    assert.equal(seenAuth, "");
+
+    // Pressing Enter (blank input) enters standalone local-only mode cleanly with zero remote sync
+    const emptyInstallDir = await mkdtemp(join(os.tmpdir(), "agy-mon-empty-"));
+    try {
+      const localFromPrompt = await runInstaller(
+        {
+          server: "",
+          joinToken: "",
+          memberToken: "",
+          dir: emptyInstallDir,
+          noAutostart: true,
+        },
+        { promptFn: async () => "   " },
+      );
+      assert.equal(localFromPrompt.localOnly, true);
+      assert.equal(localFromPrompt.server, "");
+      const localCfg = JSON.parse(await readFile(join(emptyInstallDir, "config.json"), "utf8"));
+      assert.equal(localCfg.server, "");
+      assert.equal(localCfg.endpoint, "");
+      assert.equal(localCfg.token, "");
+    } finally {
+      await rm(emptyInstallDir, { recursive: true, force: true });
+    }
+
+    const fakeGitDir = await mkdtemp(join(os.tmpdir(), "agy-mon-git-"));
+    try {
+      const { mkdir: mkdirSyncLike } = await import("node:fs/promises");
+      await mkdirSyncLike(join(fakeGitDir, ".git"));
+      const dirtyRes = await syncRepoBeforeInstall(fakeGitDir, async (_cmd, args) => {
+        if (args.includes("status")) return { stdout: " M dashboard.html\n" };
+        throw new Error("should not fetch when dirty");
+      });
+      assert.equal(dirtyRes.status, "dirty");
+
+      const calls = [];
+      const updated = await syncRepoBeforeInstall(fakeGitDir, async (_cmd, args) => {
+        calls.push(args.join(" "));
+        if (args.includes("status")) return { stdout: "" };
+        if (args.includes("rev-list")) return { stdout: "3\n" };
+        return { stdout: "" };
+      });
+      assert.equal(updated.status, "updated");
+      assert.equal(updated.behind, 3);
+      assert.ok(calls.some((c) => c.includes("pull --ff-only origin main")));
+    } finally {
+      await rm(fakeGitDir, { recursive: true, force: true });
+    }
+  } finally {
+    await new Promise((r) => mockServer.close(r));
+    await rm(installDir, { recursive: true, force: true });
+  }
+});
+
+test("statusline hook records monotonic tokens per session, filters foreign email, and preserves upstream statusLine", async () => {
+  const dir = await mkdtemp(join(os.tmpdir(), "agy-mon-sl-"));
+  const agyDir = join(dir, ".gemini", "antigravity-cli");
+  const agentDir = join(dir, ".agy-ultra-monitor");
+  const settingsPath = join(agyDir, "settings.json");
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(agyDir, { recursive: true });
+  await mkdir(agentDir, { recursive: true });
+
+  try {
+    await writeFile(settingsPath, JSON.stringify({ statusLine: { type: "command", command: "bash custom.sh", stack_with_default: false } }), "utf8");
+    const cfgRes = await configureAgyStatuslineHook(agentDir, { nodePath: "/usr/local/bin/node", settingsPath });
+    assert.equal(cfgRes.configured, true);
+    const updatedSettings = JSON.parse(await readFile(settingsPath, "utf8"));
+    assert.match(updatedSettings.statusLine.command, /statusline-hook\.mjs/);
+    assert.equal(updatedSettings.statusLine.stack_with_default, false);
+
+    await writeFile(join(agentDir, "config.json"), JSON.stringify({ account: "family@example.com" }), "utf8");
+    const r1 = recordStatuslinePayload({
+      conversation_id: "conv-1",
+      email: "family@example.com",
+      context_window: { total_input_tokens: 10_000, total_output_tokens: 500 },
+    }, { agentDir, now: new Date("2026-12-11T04:00:00Z") });
+    assert.equal(r1.recorded, true);
+    assert.equal(r1.tokensDelta, 10_500);
+
+    // Monotonic update in same session only adds delta
+    const r2 = recordStatuslinePayload({
+      conversation_id: "conv-1",
+      email: "family@example.com",
+      context_window: { total_input_tokens: 15_000, total_output_tokens: 900 },
+    }, { agentDir, now: new Date("2026-12-11T04:01:00Z") });
+    assert.equal(r2.tokensDelta, 5_400);
+
+    // Foreign personal account is ignored when account is bound
+    const rForeign = recordStatuslinePayload({
+      conversation_id: "conv-2",
+      email: "personal@example.com",
+      context_window: { total_input_tokens: 99_000, total_output_tokens: 1_000 },
+    }, { agentDir, now: new Date("2026-12-11T04:02:00Z") });
+    assert.equal(rForeign.recorded, false);
+    assert.equal(rForeign.reason, "account_mismatch");
+
+    const telemetry = JSON.parse(await readFile(join(agentDir, "agy-telemetry.json"), "utf8"));
+    assert.equal(telemetry.daily["2026-12-11"].totalTokens, 15_900);
+
+    // Restore upstream statusLine cleanly
+    const restoredRes = await restoreAgyStatuslineHook(agentDir, { settingsPath });
+    assert.equal(restoredRes.restored, true);
+    const restoredSettings = JSON.parse(await readFile(settingsPath, "utf8"));
+    assert.deepEqual(restoredSettings.statusLine, { type: "command", command: "bash custom.sh", stack_with_default: false });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("overlayLiveHookTelemetry overlays latest hook tokens and email without waiting for full sample", async () => {
+  const dir = await mkdtemp(join(os.tmpdir(), "agy-mon-overlay-"));
+  try {
+    const telemetryPath = join(dir, "agy-telemetry.json");
+    await writeFile(telemetryPath, JSON.stringify({
+      daily: { "2026-12-11": { totalTokens: 42_500 } },
+      lastEmail: "member@example.com",
+    }), "utf8");
+    const baseSnapshot = {
+      familyAccount: null,
+      antigravity: { accountEmail: null },
+      agyCli: {
+        accountEmail: null,
+        dailyActivity30: [{ date: "2026-12-11", sessions: 5, bytes: 1024, tokens: 0 }],
+      },
+      stats: { agyHookTokens: 0 },
+    };
+    const merged = overlayLiveHookTelemetry(baseSnapshot, telemetryPath);
+    assert.equal(merged.familyAccount, "member@example.com");
+    assert.equal(merged.agyCli.accountEmail, "member@example.com");
+    assert.equal(merged.agyCli.dailyActivity30[0].tokens, 42_500);
+    assert.equal(merged.stats.agyHookTokens, 42_500);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("probeAgyTranscriptTokens aggregates CLI and Orca tokens by Beijing date with mtime/size cache", async () => {
+  const dir = await mkdtemp(join(os.tmpdir(), "agy-mon-transcript-"));
+  try {
+    const { mkdir } = await import("node:fs/promises");
+    const cliConv = join(dir, "cli-brain", "conv-1", ".system_generated", "logs");
+    const orcaConv = join(dir, "orca-sessions", "hash-a", "brain", "conv-2", ".system_generated", "logs");
+    const dupConv = join(dir, "orca-sessions", "hash-b", "brain", "conv-1", ".system_generated", "logs");
+    await mkdir(cliConv, { recursive: true });
+    await mkdir(orcaConv, { recursive: true });
+    await mkdir(dupConv, { recursive: true });
+
+    const cliLine = JSON.stringify({
+      created_at: "2026-12-10T17:30:00Z", // 2026-12-11 01:30 Asia/Shanghai
+      input_tokens: 1000,
+      output_tokens: 200,
+      cache_read_tokens: 8800,
+      content: "ignored secret text",
+    });
+    const orcaLine = JSON.stringify({
+      created_at: "2026-12-11T04:00:00Z", // 2026-12-11 12:00 Asia/Shanghai
+      input_tokens: 5000,
+      output_tokens: 1000,
+      cache_read_tokens: 94000,
+    });
+    await writeFile(join(cliConv, "transcript.jsonl"), `${cliLine}\n`, "utf8");
+    await writeFile(join(dupConv, "transcript.jsonl"), `${cliLine}\n`, "utf8");
+    await writeFile(join(orcaConv, "transcript.jsonl"), `${orcaLine}\n`, "utf8");
+
+    const paths = {
+      brainDirs: [join(dir, "cli-brain")],
+      orcaSessionRoots: [join(dir, "orca-sessions")],
+    };
+    const now = new Date("2026-12-11T08:00:00Z");
+    const first = await probeAgyTranscriptTokens(paths, new Map(), now);
+    assert.equal(first.fileCount, 2); // conv-1 deduplicated
+    assert.equal(first.daily["2026-12-11"].totalTokens, 110_000);
+    assert.equal(first.daily["2026-12-11"].freshTokens, 7_200);
+    assert.equal(first.daily["2026-12-11"].cacheReadTokens, 102_800);
+
+    // Appending a new turn updates the cached result immediately
+    const secondTurn = JSON.stringify({
+      created_at: "2026-12-11T05:00:00Z",
+      input_tokens: 500,
+      output_tokens: 500,
+      cache_read_tokens: 9000,
+    });
+    await appendFile(join(orcaConv, "transcript.jsonl"), `${secondTurn}\n`, "utf8");
+    const second = await probeAgyTranscriptTokens(paths, first.nextCache, now);
+    assert.equal(second.daily["2026-12-11"].totalTokens, 120_000);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("runSelfUpgrade pulls git repo or falls back cleanly while preserving pairing config, and /api/upgrade enforces CSRF", async () => {
+  const dir = await mkdtemp(join(os.tmpdir(), "agy-mon-upgrade-"));
+  try {
+    const { mkdir } = await import("node:fs/promises");
+    const installDir = join(dir, "agent");
+    const repoDir = join(dir, "repo");
+    await mkdir(installDir, { recursive: true });
+    await mkdir(join(repoDir, ".git"), { recursive: true });
+    for (const f of ["probe.mjs", "agent.mjs", "install.mjs", "statusline-hook.mjs", "dashboard.html", "version.json"]) {
+      await writeFile(join(repoDir, f), f === "version.json" ? '{"version":"1.0.0"}\n' : `// upgraded ${f}\n`, "utf8");
+    }
+    await writeFile(join(installDir, "config.json"), JSON.stringify({
+      server: "https://dashboard.example.com",
+      endpoint: "https://dashboard.example.com/api/family-usage/ingest",
+      token: "fqa_keep_existing_token_1234567890123456",
+      member: "Dev-Laptop",
+      account: "user@example.com",
+      repoDir,
+    }), "utf8");
+    await writeFile(join(installDir, "agy-telemetry.json"), JSON.stringify({ daily: { "2026-12-11": { totalTokens: 999 } } }), "utf8");
+
+    const up = await runSelfUpgrade(installDir, {
+      skipHook: true,
+      execGit: async (_cmd, args) => {
+        if (args.includes("status")) return { stdout: "" };
+        if (args.includes("rev-list")) return { stdout: "2\n" };
+        return { stdout: "" };
+      },
+    });
+    assert.equal(up.ok, true);
+    assert.equal(up.source, "git");
+    assert.equal(up.updatedCommits, 2);
+
+    const cfgAfter = JSON.parse(await readFile(join(installDir, "config.json"), "utf8"));
+    assert.equal(cfgAfter.token, "fqa_keep_existing_token_1234567890123456");
+    assert.equal(cfgAfter.member, "Dev-Laptop");
+    assert.equal(await readFile(join(installDir, "dashboard.html"), "utf8"), "// upgraded dashboard.html\n");
+    const telemetryAfter = JSON.parse(await readFile(join(installDir, "agy-telemetry.json"), "utf8"));
+    assert.equal(telemetryAfter.daily["2026-12-11"].totalTokens, 999);
+
+    // Verify /api/upgrade enforces X-Agy-Local & Origin CSRF checks
+    let called = false;
+    const srv = await startUiServer(
+      { latest: { memberName: "Dev-Laptop" }, startedAt: "2026-12-11T00:00:00.000Z" },
+      0,
+      true,
+      null,
+      async () => {
+        called = true;
+        return { source: "git", updatedCommits: 1 };
+      },
+      {
+        currentVersion: "1.0.0",
+        skipInitialCheck: true,
+        checkVersionFn: async () => ({ current: "1.0.0", latest: "1.1.0", updateAvailable: true, source: "github", checkedAt: "2026-12-11T00:00:00.000Z" }),
+      },
+    );
+    try {
+      const { port } = srv.address();
+      const statusWithCheck = await fetch(`http://127.0.0.1:${port}/api/local-status?checkUpdate=1`).then((r) => r.json());
+      assert.equal(statusWithCheck.version.current, "1.0.0");
+      assert.equal(statusWithCheck.version.latest, "1.1.0");
+      assert.equal(statusWithCheck.version.updateAvailable, true);
+
+      const forbidden = await fetch(`http://127.0.0.1:${port}/api/upgrade`, { method: "POST" });
+      assert.equal(forbidden.status, 403);
+      assert.equal(called, false);
+
+      const okRes = await fetch(`http://127.0.0.1:${port}/api/upgrade`, {
+        method: "POST",
+        headers: {
+          "X-Agy-Local": "1",
+          Origin: `http://127.0.0.1:${port}`,
+        },
+      });
+      assert.equal(okRes.status, 200);
+      const body = await okRes.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.source, "git");
+      assert.equal(called, true);
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("compareSemver, readLocalVersion, and checkRemoteVersion detect outdated agent with server fallback", async () => {
+  assert.equal(compareSemver("1.3.0", "1.2.0"), 1);
+  assert.equal(compareSemver("1.2.0", "v1.2.0"), 0);
+  assert.equal(compareSemver("1.1.9", "1.2.0"), -1);
+  assert.match(readLocalVersion(), /^\d+\.\d+\.\d+$/);
+
+  let calls = 0;
+  const fallbackRes = await checkRemoteVersion({
+    currentVersion: "1.0.0",
+    serverOrigin: "https://dashboard.example.com",
+    fetchImpl: async (url) => {
+      calls += 1;
+      if (String(url).includes("raw.githubusercontent.com")) {
+        throw new Error("timeout");
+      }
+      return { ok: true, json: async () => ({ version: "1.0.5" }) };
+    },
+  });
+  assert.equal(calls, 2);
+  assert.equal(fallbackRes.source, "server");
+  assert.equal(fallbackRes.latest, "1.0.5");
+  assert.equal(fallbackRes.updateAvailable, true);
+});
+
+test("security hardening enforces HTTPS-only remotes, DNS rebinding protection, local-only mode, and file permissions", async () => {
+  // 1. HTTPS-only for external servers; loopback HTTP allowed for local tests
+  assert.equal(resolveServerOrigin("https://example.com/path"), "https://example.com");
+  assert.equal(resolveServerOrigin("http://127.0.0.1:4173"), "http://127.0.0.1:4173");
+  assert.throws(() => resolveServerOrigin("http://evil.example.com"), /不安全的服务端协议/);
+  assert.throws(() => resolveServerOrigin("file:///etc/passwd"), /不安全的服务端协议/);
+  assert.equal(resolveIngestEndpoint("http://evil.example.com"), "");
+
+  // 2. Pairing code format (including bundled agp_ HTTPS enforcement) & install dir injection guards
+  const validBundled = encodePairingCode("https://dashboard.example.com", "famj_1234567890abcdefghij");
+  assert.equal(isValidPairingCodeFormat(validBundled), true);
+  assert.equal(isValidPairingCodeFormat("famj_1234567890abcdefghij"), true);
+  assert.equal(isValidPairingCodeFormat("123456"), false);
+  const badProtoBundled = `agp_${Buffer.from(JSON.stringify({ s: "http://evil.example.com", k: "famj_1234567890abcdefghij" })).toString("base64url")}`;
+  assert.equal(isValidPairingCodeFormat(badProtoBundled), false);
+  assert.throws(() => decodePairingCode(badProtoBundled), /不安全的服务端协议/);
+  assert.throws(() => assertSafeInstallDir("/tmp/bad&dir"), /不安全字符/);
+
+  // 3. DNS rebinding guard & security headers on 127.0.0.1 UI server
+  assert.equal(isAllowedLoopbackHost("127.0.0.1:4318"), true);
+  assert.equal(isAllowedLoopbackHost("localhost:4318"), true);
+  assert.equal(isAllowedLoopbackHost("evil.example.com:4318"), false);
+
+  const srv = await startUiServer(
+    { latest: { memberName: "Dev-Laptop" }, startedAt: "2026-12-11T00:00:00.000Z" },
+    0,
+    true,
+    null,
+    null,
+    { skipInitialCheck: true },
+  );
+  try {
+    const { port } = srv.address();
+    const ok = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get("x-frame-options"), "DENY");
+    assert.equal(ok.headers.get("x-content-type-options"), "nosniff");
+    assert.ok(ok.headers.get("content-security-policy")?.includes("default-src 'none'"));
+
+    const httpMod = await import("node:http");
+    const rebStatus = await new Promise((resolveReq, rejectReq) => {
+      const req = httpMod.request(
+        { hostname: "127.0.0.1", port, path: "/api/local-status", method: "GET", headers: { Host: `evil.example:${port}` } },
+        (res) => {
+          res.resume();
+          resolveReq(res.statusCode);
+        },
+      );
+      req.on("error", rejectReq);
+      req.end();
+    });
+    assert.equal(rebStatus, 403);
+  } finally {
+    await new Promise((r) => srv.close(r));
+  }
+
+  // 4. Local-only standalone installation mode (zero remote server or pairing required)
+  const localDir = await mkdtemp(join(os.tmpdir(), "agy-mon-local-only-"));
+  try {
+    const localRes = await runInstaller({
+      server: "",
+      joinToken: "",
+      memberToken: "",
+      member: "Standalone",
+      account: "",
+      dir: localDir,
+      localOnly: true,
+      noAutostart: true,
+      forceDownload: false,
+    });
+    assert.equal(localRes.localOnly, true);
+    const localCfg = JSON.parse(await readFile(join(localDir, "config.json"), "utf8"));
+    assert.equal(localCfg.server, "");
+    assert.equal(localCfg.endpoint, "");
+    assert.equal(localCfg.token, "");
+
+    // 5. Reject world-writable upstream statusLine file on POSIX
+    if (process.platform !== "win32") {
+      const { chmod } = await import("node:fs/promises");
+      const upFile = join(localDir, "statusline-upstream.json");
+      await writeFile(upFile, '{"command":"echo hi"}', "utf8");
+      await chmod(upFile, 0o600);
+      assert.equal(isSafeUpstreamFile(upFile), true);
+      await chmod(upFile, 0o666);
+      assert.equal(isSafeUpstreamFile(upFile), false);
+    }
+  } finally {
+    await rm(localDir, { recursive: true, force: true });
+  }
+});

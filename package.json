@@ -1,0 +1,36 @@
+{
+  "name": "agy-ultra-monitor",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency local quota & token dashboard for Google AI Ultra 20x / Pro, Antigravity CLI, Orca, and Antigravity IDE",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yxx397/agy-ultra-monitor.git"
+  },
+  "homepage": "https://github.com/yxx397/agy-ultra-monitor#readme",
+  "bugs": {
+    "url": "https://github.com/yxx397/agy-ultra-monitor/issues"
+  },
+  "keywords": [
+    "google-ai-ultra",
+    "gemini",
+    "antigravity",
+    "quota-monitor",
+    "token-tracker",
+    "zero-dependency",
+    "nodejs"
+  ],
+  "scripts": {
+    "install-agent": "node install.mjs",
+    "uninstall-agent": "node install.mjs --uninstall",
+    "demo": "node agent.mjs --demo",
+    "doctor": "node agent.mjs --doctor",
+    "check": "node scripts/check.mjs",
+    "test": "node --test agent.test.mjs"
+  }
+}
