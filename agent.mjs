@@ -22,6 +22,9 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const GITHUB_VERSION_URL = "https://raw.githubusercontent.com/yxx397/agy-ultra-monitor/main/version.json";
 const VERSION_CACHE_TTL_MS = 10 * 60_000;
 const VERSION_FORCE_MIN_INTERVAL_MS = 3_000;
+const AUTO_UPDATE_INITIAL_DELAY_MS = 90_000;
+const AUTO_UPDATE_INTERVAL_MS = 30 * 60_000;
+const AUTO_UPDATE_FAILURE_COOLDOWN_MS = 30 * 60_000;
 
 export function readLocalVersion(dir = __dirname) {
   try {
@@ -82,6 +85,43 @@ export async function checkRemoteVersion({
     source: null,
     checkedAt: new Date().toISOString(),
   };
+}
+
+export async function runAutoUpdateCheck({
+  currentVersion = readLocalVersion(),
+  serverOrigin = "",
+  installDir = dirname(defaultAgentConfigPath()),
+  checkVersionFn = () => checkRemoteVersion({ currentVersion, serverOrigin }),
+  upgradeFn = (dir, opts) => runSelfUpgrade(dir, opts),
+  restartFn = (dir) => scheduleAgentRestart(dir),
+  state = {},
+  nowMs = Date.now(),
+} = {}) {
+  if (state.upgrading) return { action: "skipped", reason: "in_flight" };
+  const ver = await checkVersionFn();
+  if (!ver?.updateAvailable || !ver.latest || compareSemver(ver.latest, currentVersion) <= 0) {
+    return { action: "up_to_date", version: ver };
+  }
+  if (
+    state.lastAutoUpgradeFailedVersion === ver.latest
+    && typeof state.lastAutoUpgradeFailedAt === "number"
+    && nowMs - state.lastAutoUpgradeFailedAt < AUTO_UPDATE_FAILURE_COOLDOWN_MS
+  ) {
+    return { action: "skipped", reason: "cooldown", latest: ver.latest };
+  }
+  state.upgrading = true;
+  try {
+    const result = await upgradeFn(installDir, { targetVersion: ver.latest });
+    console.log(`[agy-monitor] 发现新版本 v${ver.latest}（当前 v${currentVersion}），已自动更新，正在无感重启…`);
+    await restartFn(installDir);
+    return { action: "upgraded", latest: ver.latest, source: result?.source ?? null };
+  } catch (err) {
+    state.upgrading = false;
+    state.lastAutoUpgradeFailedVersion = ver.latest;
+    state.lastAutoUpgradeFailedAt = nowMs;
+    console.warn(`[agy-monitor] 自动更新至 v${ver.latest} 失败，将在稍后重试: ${err?.message || err}`);
+    return { action: "failed", latest: ver.latest, error: err?.message || String(err) };
+  }
 }
 
 export const defaultAgentConfigPath = () => join(process.env.AGY_MONITOR_DIR || join(os.homedir(), ".agy-ultra-monitor"), "config.json");
@@ -508,7 +548,8 @@ export async function startUiServer(state, port, allowEphemeralFallback = false,
   if (!versionOpts.skipInitialCheck) {
     void refreshVersion(false);
   }
-  let upgrading = false;
+  const isUpgrading = () => Boolean(state.upgrading);
+  const setUpgrading = (v) => { state.upgrading = v; };
   const isValidLocalMutation = (req) => {
     const origin = req.headers.origin;
     const host = req.headers.host;
@@ -547,7 +588,7 @@ export async function startUiServer(state, port, allowEphemeralFallback = false,
         res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
         return;
       }
-      if (upgrading) {
+      if (isUpgrading()) {
         res.writeHead(409, { ...SECURITY_HEADERS, "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ ok: false, error: "正在更新中，请稍候" }));
         return;
@@ -558,11 +599,11 @@ export async function startUiServer(state, port, allowEphemeralFallback = false,
         return;
       }
       const forceUpgrade = url.searchParams.get("force") === "1";
-      upgrading = true;
+      setUpgrading(true);
       Promise.resolve(forceUpgrade ? versionInfo : refreshVersion(true))
         .then((ver) => {
           if (!forceUpgrade && !ver?.updateAvailable) {
-            upgrading = false;
+            setUpgrading(false);
             res.writeHead(200, {
               ...SECURITY_HEADERS,
               "Content-Type": "application/json; charset=utf-8",
@@ -571,7 +612,7 @@ export async function startUiServer(state, port, allowEphemeralFallback = false,
             res.end(JSON.stringify({ ok: true, skipped: true, reason: "up_to_date", version: ver }));
             return null;
           }
-          return Promise.resolve(onUpgrade()).then((result) => {
+          return Promise.resolve(onUpgrade(ver?.latest || "")).then((result) => {
             res.writeHead(200, {
               ...SECURITY_HEADERS,
               "Content-Type": "application/json; charset=utf-8",
@@ -584,13 +625,13 @@ export async function startUiServer(state, port, allowEphemeralFallback = false,
                 void afterResponse();
               }, 150);
             } else {
-              upgrading = false;
+              setUpgrading(false);
             }
             return null;
           });
         })
         .catch((err) => {
-          upgrading = false;
+          setUpgrading(false);
           res.writeHead(500, { ...SECURITY_HEADERS, "Content-Type": "application/json; charset=utf-8" });
           res.end(JSON.stringify({ ok: false, error: err?.message || "更新失败" }));
         });
@@ -731,16 +772,18 @@ async function main() {
 
   let server = null;
   let timer = null;
+  let autoUpdateTimer = null;
   let stopped = false;
+  const installDir = dirname(opts.configPath);
   const shutdown = () => {
     stopped = true;
     if (timer) clearTimeout(timer);
+    if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
     if (server) server.close(() => process.exit(0));
     else process.exit(0);
   };
 
   if (!opts.noUi) {
-    const installDir = dirname(opts.configPath);
     server = await startUiServer(
       state,
       opts.uiPort,
@@ -749,8 +792,8 @@ async function main() {
         await runUninstaller(installDir, { fromSelf: true });
         shutdown();
       },
-      async () => {
-        const res = await runSelfUpgrade(installDir);
+      async (targetVersion = "") => {
+        const res = await runSelfUpgrade(installDir, { targetVersion });
         return {
           source: res.source,
           updatedCommits: res.updatedCommits,
@@ -758,6 +801,7 @@ async function main() {
           afterResponse: async () => {
             stopped = true;
             if (timer) clearTimeout(timer);
+            if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
             await scheduleAgentRestart(installDir);
           },
         };
@@ -769,7 +813,8 @@ async function main() {
   }
   console.log(
     `[agy-monitor] 设备 "${opts.member}" 守护运行中 · 每 ${opts.intervalSec}s 采样一次`
-    + (opts.endpoint ? ` · 上报至 ${opts.endpoint}` : " · 仅本机模式"),
+    + (opts.endpoint ? ` · 上报至 ${opts.endpoint}` : " · 仅本机模式")
+    + (!opts.demo ? " · 已启用后台自动更新" : ""),
   );
 
   // Single-flight recursive timer prevents overlapping probes when a child command or host sleep stalls
@@ -787,6 +832,34 @@ async function main() {
     }, opts.intervalSec * 1000);
   };
   scheduleNextSample();
+
+  if (!opts.demo) {
+    const scheduleAutoUpdate = (delayMs) => {
+      if (stopped) return;
+      autoUpdateTimer = setTimeout(async () => {
+        if (stopped) return;
+        try {
+          await runAutoUpdateCheck({
+            currentVersion: readLocalVersion(),
+            serverOrigin: state.serverOrigin || "",
+            installDir,
+            state,
+            restartFn: async (dir) => {
+              stopped = true;
+              if (timer) clearTimeout(timer);
+              if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
+              await scheduleAgentRestart(dir);
+            },
+          });
+        } catch (err) {
+          console.warn(`[agy-monitor] Auto-update check error: ${err?.message || err}`);
+        } finally {
+          scheduleAutoUpdate(AUTO_UPDATE_INTERVAL_MS);
+        }
+      }, delayMs);
+    };
+    scheduleAutoUpdate(AUTO_UPDATE_INITIAL_DELAY_MS);
+  }
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 }

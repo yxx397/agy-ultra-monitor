@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0] - 2026-12-12
+
+### Added
+- **后台自动无感更新（默认常开）**：守护进程在启动 90 秒后及之后每 30 分钟自动检查 GitHub `version.json`（服务端镜像兜底），检测到新版本后自动拉取并无感重启，无需手动点按钮；同一版本升级失败后自动冷却 30 分钟防死循环，与手动更新共享并发锁。
+- **原子暂存 + 语法完整性校验**：`runSelfUpgrade` 升级时先写入临时目录，逐一校验 `version.json`、`dashboard.html` 及所有 `.mjs` 文件的 Node 语法（`node --check`），全部通过后再原子替换，避免半截下载损坏本地进程。
+
 ## [1.1.2] - 2026-12-12
 
 ### Fixed

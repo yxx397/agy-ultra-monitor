@@ -1,7 +1,7 @@
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
-import { access, chmod, copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { stdin, stdout } from "node:process";
@@ -639,11 +639,55 @@ export async function runInstaller(opts = parseInstallArgs(), helpers = {}) {
   return { configPath, remark, account: detectedEmail, server: isLocalOnly ? "" : effectiveServer, service, upgraded: canReuseExisting, localOnly: isLocalOnly };
 }
 
+async function verifyRuntimeFiles(dir, files) {
+  for (const file of files) {
+    const fullPath = join(dir, file);
+    const content = await readFile(fullPath, "utf8");
+    if (!content.trim()) {
+      throw new Error(`校验失败：${file} 内容为空`);
+    }
+    if (file === "version.json") {
+      const parsed = JSON.parse(content);
+      const ver = typeof parsed?.version === "string" ? parsed.version.trim().replace(/^v/i, "") : "";
+      if (!/^\d+\.\d+\.\d+/.test(ver)) {
+        throw new Error(`校验失败：version.json 版本号无效`);
+      }
+    } else if (file.endsWith(".html")) {
+      if (!/<!doctype html>/i.test(content) || !content.includes("</html>")) {
+        throw new Error(`校验失败：${file} HTML 结构不完整`);
+      }
+    } else if (file.endsWith(".mjs")) {
+      await execFileAsync(process.execPath, ["--check", fullPath], { timeout: 5000, windowsHide: true });
+    }
+  }
+}
+
+async function readVersionFromDir(dir) {
+  try {
+    const parsed = JSON.parse(await readFile(join(dir, "version.json"), "utf8"));
+    return typeof parsed?.version === "string" ? parsed.version.trim().replace(/^v/i, "") : "";
+  } catch {
+    return "";
+  }
+}
+
+function compareSemverLocal(a, b) {
+  const parse = (v) => String(v || "0.0.0").trim().replace(/^v/i, "").split(".").slice(0, 3).map((n) => Number.parseInt(n, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i += 1) {
+    if ((pa[i] ?? 0) > (pb[i] ?? 0)) return 1;
+    if ((pa[i] ?? 0) < (pb[i] ?? 0)) return -1;
+  }
+  return 0;
+}
+
 export async function runSelfUpgrade(
   installDir = join(os.homedir(), ".agy-ultra-monitor"),
   {
     server,
     repoDir,
+    targetVersion = "",
     execGit = execFileAsync,
     fetchImpl = fetch,
     skipHook = false,
@@ -659,61 +703,78 @@ export async function runSelfUpgrade(
     join(os.homedir(), "agy-ultra-monitor"),
   ].filter(Boolean);
 
+  await mkdir(installDir, { recursive: true, mode: 0o700 });
+  const stageDir = join(installDir, `.upgrade-stage-${process.pid}-${Date.now()}`);
+  await mkdir(stageDir, { recursive: true, mode: 0o700 });
+
   let source = "github";
   let updatedCommits = 0;
   let resolvedRepoDir = "";
 
-  for (const candidate of candidates) {
-    if (!existsSync(join(candidate, ".git"))) continue;
-    const syncRes = await syncRepoBeforeInstall(candidate, execGit);
-    if (syncRes.status === "updated" || syncRes.status === "up_to_date") {
-      await mkdir(installDir, { recursive: true, mode: 0o700 });
-      let copiedAll = true;
-      for (const file of RUNTIME_FILES) {
-        const src = join(candidate, file);
-        const dest = join(installDir, file);
-        try {
-          await access(src);
-          if (resolve(src) !== resolve(dest)) {
-            await copyFile(src, dest);
+  try {
+    for (const candidate of candidates) {
+      if (!existsSync(join(candidate, ".git"))) continue;
+      const syncRes = await syncRepoBeforeInstall(candidate, execGit);
+      if (syncRes.status === "updated" || syncRes.status === "up_to_date") {
+        if (targetVersion) {
+          const repoVer = await readVersionFromDir(candidate);
+          if (!repoVer || compareSemverLocal(repoVer, targetVersion) < 0) {
+            continue;
           }
-        } catch {
-          copiedAll = false;
+        }
+        let copiedAll = true;
+        for (const file of RUNTIME_FILES) {
+          const src = join(candidate, file);
+          const staged = join(stageDir, file);
+          try {
+            await access(src);
+            await copyFile(src, staged);
+          } catch {
+            copiedAll = false;
+            break;
+          }
+        }
+        if (copiedAll) {
+          source = "git";
+          updatedCommits = syncRes.behind ?? 0;
+          resolvedRepoDir = candidate;
           break;
         }
       }
-      if (copiedAll) {
-        source = "git";
-        updatedCommits = syncRes.behind ?? 0;
-        resolvedRepoDir = candidate;
-        break;
-      }
     }
-  }
 
-  if (source !== "git") {
-    await mkdir(installDir, { recursive: true, mode: 0o700 });
-    for (const file of RUNTIME_FILES) {
-      const urls = [{ src: "github", url: `${GITHUB_RAW_BASE}/${file}` }];
-      if (serverOrigin) urls.push({ src: "server", url: `${serverOrigin}/family-agent/${file}` });
-      let saved = false;
-      let lastErr = "";
-      for (const item of urls) {
-        try {
-          const res = await fetchImpl(item.url);
-          if (res.ok) {
-            await writeFile(join(installDir, file), await res.text(), "utf8");
-            source = item.src;
-            saved = true;
-            break;
+    if (source !== "git") {
+      const ts = Date.now();
+      for (const file of RUNTIME_FILES) {
+        const urls = [{ src: "github", url: `${GITHUB_RAW_BASE}/${file}?t=${ts}` }];
+        if (serverOrigin) urls.push({ src: "server", url: `${serverOrigin}/family-agent/${file}?t=${ts}` });
+        let saved = false;
+        let lastErr = "";
+        for (const item of urls) {
+          try {
+            const res = await fetchImpl(item.url, { cache: "no-store", signal: AbortSignal.timeout(10_000) });
+            if (res.ok) {
+              await writeFile(join(stageDir, file), await res.text(), "utf8");
+              source = item.src;
+              saved = true;
+              break;
+            }
+            lastErr = `${item.url} (${res.status})`;
+          } catch (err) {
+            lastErr = `${item.url} (${err.message})`;
           }
-          lastErr = `${item.url} (${res.status})`;
-        } catch (err) {
-          lastErr = `${item.url} (${err.message})`;
         }
+        if (!saved) throw new Error(`下载 ${file} 失败: ${lastErr}`);
       }
-      if (!saved) throw new Error(`下载 ${file} 失败: ${lastErr}`);
     }
+
+    await verifyRuntimeFiles(stageDir, RUNTIME_FILES);
+
+    for (const file of RUNTIME_FILES) {
+      await rename(join(stageDir, file), join(installDir, file));
+    }
+  } finally {
+    await rm(stageDir, { recursive: true, force: true }).catch(() => {});
   }
 
   if (existingConfig) {

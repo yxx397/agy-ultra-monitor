@@ -19,7 +19,7 @@ import {
   queryAgyCliUsage,
   readGeminiTelemetryDelta,
 } from "./probe.mjs";
-import { buildIdempotencyKey, checkRemoteVersion, collectSample, compareSemver, getCalibratedNowIso, isAllowedLoopbackHost, overlayLiveHookTelemetry, parseArgs, parseServerTimeMs, readLocalVersion, resolveIngestEndpoint, startUiServer } from "./agent.mjs";
+import { buildIdempotencyKey, checkRemoteVersion, collectSample, compareSemver, getCalibratedNowIso, isAllowedLoopbackHost, overlayLiveHookTelemetry, parseArgs, parseServerTimeMs, readLocalVersion, resolveIngestEndpoint, runAutoUpdateCheck, startUiServer } from "./agent.mjs";
 import { assertSafeInstallDir, buildLaunchdPlist, buildWindowsVbs, configureAgyStatuslineHook, decodePairingCode, encodePairingCode, isValidPairingCodeFormat, normalizePairingCode, pickSafeProxyEnv, resolveServerOrigin, restoreAgyStatuslineHook, runInstaller, runSelfUpgrade, syncRepoBeforeInstall } from "./install.mjs";
 import { isSafeUpstreamFile, recordStatuslinePayload } from "./statusline-hook.mjs";
 
@@ -613,7 +613,12 @@ test("runSelfUpgrade pulls git repo or falls back cleanly while preserving pairi
     await mkdir(installDir, { recursive: true });
     await mkdir(join(repoDir, ".git"), { recursive: true });
     for (const f of ["probe.mjs", "agent.mjs", "install.mjs", "statusline-hook.mjs", "dashboard.html", "version.json"]) {
-      await writeFile(join(repoDir, f), f === "version.json" ? '{"version":"1.0.0"}\n' : `// upgraded ${f}\n`, "utf8");
+      const mockContent = f === "version.json"
+        ? '{"version":"1.2.0"}\n'
+        : f === "dashboard.html"
+          ? "<!doctype html><html><body>upgraded</body></html>\n"
+          : `// upgraded ${f}\n`;
+      await writeFile(join(repoDir, f), mockContent, "utf8");
     }
     await writeFile(join(installDir, "config.json"), JSON.stringify({
       server: "https://dashboard.example.com",
@@ -640,7 +645,7 @@ test("runSelfUpgrade pulls git repo or falls back cleanly while preserving pairi
     const cfgAfter = JSON.parse(await readFile(join(installDir, "config.json"), "utf8"));
     assert.equal(cfgAfter.token, "fqa_keep_existing_token_1234567890123456");
     assert.equal(cfgAfter.member, "Dev-Laptop");
-    assert.equal(await readFile(join(installDir, "dashboard.html"), "utf8"), "// upgraded dashboard.html\n");
+    assert.equal(await readFile(join(installDir, "dashboard.html"), "utf8"), "<!doctype html><html><body>upgraded</body></html>\n");
     const telemetryAfter = JSON.parse(await readFile(join(installDir, "agy-telemetry.json"), "utf8"));
     assert.equal(telemetryAfter.daily["2026-12-11"].totalTokens, 999);
 
@@ -985,4 +990,91 @@ test("macOS system proxy parsing, safe launchd proxy env, and queryAgyCliUsage p
   assert.equal(quotaRes.status, "connected");
   assert.equal(quotaRes.buckets.length, 1);
   assert.equal(quotaRes.buckets[0].usedPct, 10);
+});
+
+test("runAutoUpdateCheck upgrades automatically on new version, cools down on failure, and runSelfUpgrade rejects corrupted downloads", async () => {
+  // 1. Up-to-date version does nothing
+  let upgradedCount = 0;
+  let restartedCount = 0;
+  const state = {};
+  const resUpToDate = await runAutoUpdateCheck({
+    currentVersion: "1.2.0",
+    installDir: "/tmp/agy-demo",
+    state,
+    checkVersionFn: async () => ({ current: "1.2.0", latest: "1.2.0", updateAvailable: false }),
+    upgradeFn: async () => { upgradedCount += 1; },
+    restartFn: async () => { restartedCount += 1; },
+  });
+  assert.equal(resUpToDate.action, "up_to_date");
+  assert.equal(upgradedCount, 0);
+  assert.equal(restartedCount, 0);
+
+  // 2. Failure triggers 30m cooldown for same target version, but newer version still attempts
+  const failed = await runAutoUpdateCheck({
+    currentVersion: "1.2.0",
+    installDir: "/tmp/agy-demo",
+    state,
+    nowMs: 1_000_000,
+    checkVersionFn: async () => ({ current: "1.2.0", latest: "1.2.1", updateAvailable: true }),
+    upgradeFn: async () => { throw new Error("network glitch"); },
+    restartFn: async () => { restartedCount += 1; },
+  });
+  assert.equal(failed.action, "failed");
+  assert.equal(state.upgrading, false);
+  assert.equal(restartedCount, 0);
+
+  const cooled = await runAutoUpdateCheck({
+    currentVersion: "1.2.0",
+    installDir: "/tmp/agy-demo",
+    state,
+    nowMs: 1_000_000 + 60_000,
+    checkVersionFn: async () => ({ current: "1.2.0", latest: "1.2.1", updateAvailable: true }),
+    upgradeFn: async () => { upgradedCount += 1; },
+    restartFn: async () => { restartedCount += 1; },
+  });
+  assert.equal(cooled.action, "skipped");
+  assert.equal(cooled.reason, "cooldown");
+
+  let receivedTarget = "";
+  const autoUp = await runAutoUpdateCheck({
+    currentVersion: "1.2.0",
+    installDir: "/tmp/agy-demo",
+    state,
+    nowMs: 1_000_000 + 60_000,
+    checkVersionFn: async () => ({ current: "1.2.0", latest: "1.2.2", updateAvailable: true }),
+    upgradeFn: async (_dir, opts) => {
+      upgradedCount += 1;
+      receivedTarget = opts?.targetVersion || "";
+      return { ok: true, source: "github" };
+    },
+    restartFn: async () => { restartedCount += 1; },
+  });
+  assert.equal(autoUp.action, "upgraded");
+  assert.equal(receivedTarget, "1.2.2");
+  assert.equal(upgradedCount, 1);
+  assert.equal(restartedCount, 1);
+
+  // 3. Corrupted download must be rejected before overwriting existing valid runtime files
+  const tmpDir = await mkdtemp(join(os.tmpdir(), "agy-mon-corrupt-"));
+  try {
+    await writeFile(join(tmpDir, "agent.mjs"), "export const ok = true;\n", "utf8");
+    await assert.rejects(
+      () => runSelfUpgrade(tmpDir, {
+        skipHook: true,
+        repoDir: "",
+        targetVersion: "9.9.9",
+        execGit: async () => { throw new Error("skip git"); },
+        fetchImpl: async (url) => {
+          const s = String(url);
+          if (s.includes("version.json")) return { ok: true, text: async () => '{"version":"9.9.9"}' };
+          if (s.includes("dashboard.html")) return { ok: true, text: async () => "<!doctype html><html></html>" };
+          if (s.includes("agent.mjs")) return { ok: true, text: async () => "export const broken = (((" };
+          return { ok: true, text: async () => "export const valid = 1;\n" };
+        },
+      }),
+    );
+    assert.equal(await readFile(join(tmpDir, "agent.mjs"), "utf8"), "export const ok = true;\n");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });

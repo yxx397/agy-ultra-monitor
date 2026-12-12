@@ -7,7 +7,7 @@
 ![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-2E7D32)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0-0284C7)
 ![License: MIT](https://img.shields.io/badge/license-MIT-64748B)
-![Version](https://img.shields.io/badge/version-v1.1.0-111827)
+![Version](https://img.shields.io/badge/version-v1.2.0-111827)
 
 ![Agy Ultra Monitor 本机看板预览](docs/preview.png)
 
@@ -20,7 +20,7 @@
 - **双模式一步安装**：同一条安装命令，提示时**输入配对码**即同步到远端看板，**直接按回车**即进入纯本机离线模式（零外部联网）。
 - **2026 年 12 月额度对照**：内置 Google AI Pro（1×）/ Ultra 5× / Ultra 20× 每周基准额度参考表，实时换算消耗水位。
 - **安全与隐私优先**：仅监听 `127.0.0.1`，内置 DNS Rebinding 防护、严格 CSP、Origin + 自定义头 CSRF 校验、HTTPS-only 远端限制与 `0600` 配置文件权限。
-- **跨平台开机自启 & 一键热更新**：支持 macOS (`launchd`)、Windows (`schtasks` / 启动项)、Linux (`systemd --user`)；看板右上角自带版本检测与无感热更新。
+- **跨平台开机自启 & 自动静默更新**：支持 macOS (`launchd`)、Windows (`schtasks` / 启动项)、Linux (`systemd --user`)；后台定时检测 GitHub 新版本并在语法校验通过后自动无感升级重启，看板右上角亦支持手动立即检查。
 
 ---
 
@@ -50,7 +50,7 @@ node install.mjs
 | 操作 | 命令 |
 | :--- | :--- |
 | **查看本机看板** | 浏览器打开 `http://127.0.0.1:4318` |
-| **一键无感更新** | 打开 `http://127.0.0.1:4318` 点击右上角 **「检查更新 / 升级」**，或重新运行 `node install.mjs`（自动保留已有配对，无需重输配对码） |
+| **自动 / 手动无感更新** | 后台每 30 分钟自动检测 GitHub 新版本并校验后无感升级重启；也可随时在 `http://127.0.0.1:4318` 点击右上角 **「检查更新 / 升级」** 立即触发 |
 | **多账号锁定（可选）** | 如果本机登录过多个 Google 账号，安装时追加 `--account member@example.com` 仅统计指定账号 |
 | **彻底卸载** | 打开 `http://127.0.0.1:4318` 点击右上角 **「卸载本机服务」**，或终端执行 `node ~/.agy-ultra-monitor/install.mjs --uninstall`（Windows：`node "$HOME\.agy-ultra-monitor\install.mjs" --uninstall`） |
 
