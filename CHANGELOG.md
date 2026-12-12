@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.1.2] - 2026-12-12
+
+### Fixed
+- **macOS 后台系统代理自动适配**：`queryAgyCliUsage` 在 macOS 后台服务（`launchd`）首次请求配额失败且未设置显式代理环境变量时，自动通过 `scutil --proxy` 检测当前激活的系统代理（HTTP/HTTPS/SOCKS）并重试，解决非 TUN 模式下配额窗口为空的问题。
+- **macOS `launchd` 代理与路径补齐**：`install.mjs` 自动保留无凭据的本地代理环境变量与 `~/.local/bin` 路径，`findAgyBinaries` 扩展更多 `agy` 安装路径候选。
+- **本机看板配额诊断提示**：当未读取到配额窗口时，在本机看板空态卡片中直接展示 `quotaError` 精简诊断信息。
+
 ## [1.1.1] - 2026-12-12
 
 ### Fixed

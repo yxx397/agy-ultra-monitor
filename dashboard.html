@@ -597,7 +597,8 @@
         }
       }
       if (!quotas.length) {
-        quotaEl.innerHTML = `<div class="empty-box">暂未读取到配额窗口（请先登录并运行一次 <code class="mono">agy</code> 或 Antigravity IDE）。</div>`;
+        const errDetail = agy.quotaError ? `<br /><span class="mono" style="font-size:11.5px;opacity:0.85;">诊断信息：${escapeHtml(agy.quotaError)}</span>` : "";
+        quotaEl.innerHTML = `<div class="empty-box">暂未读取到配额窗口（请确认本机已登录 <code class="mono">agy</code> 或打开 Antigravity IDE，macOS 请检查系统代理）。${errDetail}</div>`;
       } else {
         quotaEl.innerHTML = `<div class="quota-grid">${quotas.map((q) => {
           const rem = Number(q.remainingPct ?? 0);

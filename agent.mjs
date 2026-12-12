@@ -357,6 +357,7 @@ export async function collectSample(state, opts) {
     status: agyProcs.length > 0 ? "running" : agyQuota.status === "connected" || agyActivity.totalSessions > 0 ? "idle" : "not_found",
     pids: agyProcs.map((p) => p.pid),
     quotaStatus: agyQuota.status,
+    quotaError: agyQuota.error ?? null,
     quotaSource: agyQuota.binary ? "agy usage --json" : null,
     accountEmail: hookEmail || agyQuota.accountEmail || null,
     quotas: agyQuota.buckets,

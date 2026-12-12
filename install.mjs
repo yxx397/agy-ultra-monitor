@@ -137,10 +137,25 @@ function escapeXml(value) {
     .replaceAll("'", "&apos;");
 }
 
-export function buildLaunchdPlist({ nodePath, agentPath, logPath, pathEnv }) {
-  const mergedPath = [pathEnv, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+export function pickSafeProxyEnv(sourceEnv = process.env) {
+  const keys = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "no_proxy"];
+  const picked = {};
+  for (const key of keys) {
+    const raw = typeof sourceEnv?.[key] === "string" ? sourceEnv[key].trim() : "";
+    if (!raw || /[\0\r\n]/.test(raw) || raw.includes("@")) continue;
+    picked[key] = raw;
+  }
+  return picked;
+}
+
+export function buildLaunchdPlist({ nodePath, agentPath, logPath, pathEnv, proxyEnv = {} }) {
+  const mergedPath = [pathEnv, join(os.homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
     .filter(Boolean)
     .join(":");
+  const safeProxy = pickSafeProxyEnv(proxyEnv);
+  const extraEnvEntries = Object.entries(safeProxy)
+    .map(([k, v]) => `    <key>${escapeXml(k)}</key>\n    <string>${escapeXml(v)}</string>`)
+    .join("\n");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -155,7 +170,7 @@ export function buildLaunchdPlist({ nodePath, agentPath, logPath, pathEnv }) {
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>${escapeXml(mergedPath)}</string>
+    <string>${escapeXml(mergedPath)}</string>${extraEnvEntries ? `\n${extraEnvEntries}` : ""}
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -305,6 +320,7 @@ async function installMacLaunchd(installDir) {
       agentPath: join(installDir, "agent.mjs"),
       logPath,
       pathEnv: process.env.PATH || "",
+      proxyEnv: process.env,
     }),
     "utf8",
   );

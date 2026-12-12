@@ -12,13 +12,15 @@ import {
   parseAgyCliLine,
   parseAgyUsageStdout,
   parseListeningPorts,
+  parseMacSystemProxy,
   parseProcessLine,
   probeAgyCliActivity,
   probeAgyTranscriptTokens,
+  queryAgyCliUsage,
   readGeminiTelemetryDelta,
 } from "./probe.mjs";
 import { buildIdempotencyKey, checkRemoteVersion, collectSample, compareSemver, getCalibratedNowIso, isAllowedLoopbackHost, overlayLiveHookTelemetry, parseArgs, parseServerTimeMs, readLocalVersion, resolveIngestEndpoint, startUiServer } from "./agent.mjs";
-import { assertSafeInstallDir, buildLaunchdPlist, buildWindowsVbs, configureAgyStatuslineHook, decodePairingCode, encodePairingCode, isValidPairingCodeFormat, normalizePairingCode, resolveServerOrigin, restoreAgyStatuslineHook, runInstaller, runSelfUpgrade, syncRepoBeforeInstall } from "./install.mjs";
+import { assertSafeInstallDir, buildLaunchdPlist, buildWindowsVbs, configureAgyStatuslineHook, decodePairingCode, encodePairingCode, isValidPairingCodeFormat, normalizePairingCode, pickSafeProxyEnv, resolveServerOrigin, restoreAgyStatuslineHook, runInstaller, runSelfUpgrade, syncRepoBeforeInstall } from "./install.mjs";
 import { isSafeUpstreamFile, recordStatuslinePayload } from "./statusline-hook.mjs";
 
 test("parseProcessLine extracts pid, csrf_token and hinted port", () => {
@@ -907,4 +909,80 @@ test("serverTime calibration corrects slow-clock WSL2 drift on sync and subseque
   const snap2 = await collectSample(state, opts);
   assert.ok(Date.parse(reportedPayloads[1].reportedAt) - Date.now() > 40 * 60_000);
   assert.equal(snap2.sync.lastSuccessAt, futureServerIso);
+});
+
+test("macOS system proxy parsing, safe launchd proxy env, and queryAgyCliUsage proxy fallback retry", async () => {
+  const scutilSample = [
+    "<dictionary> {",
+    "  HTTPEnable : 1",
+    "  HTTPPort : 7890",
+    "  HTTPProxy : 127.0.0.1",
+    "  HTTPSEnable : 1",
+    "  HTTPSPort : 7890",
+    "  HTTPSProxy : 127.0.0.1",
+    "  SOCKSEnable : 1",
+    "  SOCKSPort : 7891",
+    "  SOCKSProxy : 127.0.0.1",
+    "}",
+  ].join("\n");
+  assert.deepEqual(parseMacSystemProxy(scutilSample), {
+    HTTPS_PROXY: "http://127.0.0.1:7890",
+    HTTP_PROXY: "http://127.0.0.1:7890",
+    ALL_PROXY: "socks5://127.0.0.1:7891",
+  });
+  assert.equal(parseMacSystemProxy("HTTPEnable : 0\nHTTPSEnable : 0\n"), null);
+
+  const safeProxy = pickSafeProxyEnv({
+    HTTPS_PROXY: "http://127.0.0.1:7890",
+    HTTP_PROXY: `http://${"u:secret"}@127.0.0.1:7890`,
+    ALL_PROXY: "socks5://127.0.0.1:7891",
+  });
+  assert.deepEqual(safeProxy, {
+    HTTPS_PROXY: "http://127.0.0.1:7890",
+    ALL_PROXY: "socks5://127.0.0.1:7891",
+  });
+  const plist = buildLaunchdPlist({
+    nodePath: "/usr/local/bin/node",
+    agentPath: "/tmp/agy-demo/.agy-ultra-monitor/agent.mjs",
+    logPath: "/tmp/agy-demo/.agy-ultra-monitor/agent.log",
+    pathEnv: "/usr/bin",
+    proxyEnv: safeProxy,
+  });
+  assert.ok(plist.includes("<key>HTTPS_PROXY</key>"));
+  assert.ok(plist.includes("<string>http://127.0.0.1:7890</string>"));
+  assert.ok(!plist.includes("secret"));
+
+  let attempts = 0;
+  let retryEnv = null;
+  const quotaRes = await queryAgyCliUsage(["/tmp/agy-demo/.local/bin/agy"], "darwin", {
+    baseEnv: { PATH: "/usr/bin" },
+    detectProxyImpl: async () => ({ HTTPS_PROXY: "http://127.0.0.1:7890" }),
+    execImpl: async (_cmd, _args, options) => {
+      attempts += 1;
+      if (attempts === 1) {
+        const err = new Error("ETIMEDOUT");
+        err.code = "ETIMEDOUT";
+        throw err;
+      }
+      retryEnv = options.env;
+      return {
+        stdout: JSON.stringify({
+          status: "SUCCESS",
+          command: {
+            data: {
+              groups: [{
+                name: "Gemini Models",
+                buckets: [{ id: "gemini-5h", window: "5h", remaining_fraction: 0.9 }],
+              }],
+            },
+          },
+        }),
+      };
+    },
+  });
+  assert.equal(attempts, 2);
+  assert.equal(retryEnv?.HTTPS_PROXY, "http://127.0.0.1:7890");
+  assert.equal(quotaRes.status, "connected");
+  assert.equal(quotaRes.buckets.length, 1);
+  assert.equal(quotaRes.buckets[0].usedPct, 10);
 });

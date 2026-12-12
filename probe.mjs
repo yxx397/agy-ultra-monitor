@@ -679,6 +679,50 @@ export function normalizeAgyUsagePayload(payload) {
   return buckets;
 }
 
+export function parseMacSystemProxy(scutilOutput) {
+  const text = String(scutilOutput || "");
+  if (!text) return null;
+  const readStr = (key) => {
+    const m = text.match(new RegExp(`^\\s*${key}\\s*:\\s*([^\\s\\r\\n]+)\\s*$`, "m"));
+    return m ? m[1].trim() : "";
+  };
+  const readInt = (key) => {
+    const v = Number(readStr(key));
+    return Number.isInteger(v) && v > 0 && v <= 65535 ? v : 0;
+  };
+  const isSafeHost = (h) => Boolean(h) && /^[a-zA-Z0-9._:-]+$/.test(h) && !h.includes("@");
+
+  const env = {};
+  if (readInt("HTTPSEnable") === 1) {
+    const host = readStr("HTTPSProxy");
+    const port = readInt("HTTPSPort");
+    if (isSafeHost(host) && port) env.HTTPS_PROXY = `http://${host}:${port}`;
+  }
+  if (readInt("HTTPEnable") === 1) {
+    const host = readStr("HTTPProxy");
+    const port = readInt("HTTPPort");
+    if (isSafeHost(host) && port) env.HTTP_PROXY = `http://${host}:${port}`;
+  }
+  if (readInt("SOCKSEnable") === 1) {
+    const host = readStr("SOCKSProxy");
+    const port = readInt("SOCKSPort");
+    if (isSafeHost(host) && port) env.ALL_PROXY = `socks5://${host}:${port}`;
+  }
+  if (!env.HTTPS_PROXY && env.HTTP_PROXY) env.HTTPS_PROXY = env.HTTP_PROXY;
+  if (!env.HTTPS_PROXY && env.ALL_PROXY) env.HTTPS_PROXY = env.ALL_PROXY;
+  return Object.keys(env).length > 0 ? env : null;
+}
+
+export async function detectMacSystemProxyEnv(platform = process.platform) {
+  if (platform !== "darwin") return null;
+  try {
+    const { stdout } = await execFileBounded("scutil", ["--proxy"], { timeout: 2500 });
+    return parseMacSystemProxy(stdout);
+  } catch {
+    return null;
+  }
+}
+
 export async function findAgyBinaries(platform = process.platform, homeDir = os.homedir()) {
   const candidates = [];
   if (process.env.AGY_BIN) candidates.push(process.env.AGY_BIN);
@@ -697,8 +741,11 @@ export async function findAgyBinaries(platform = process.platform, homeDir = os.
   } else {
     candidates.push(
       join(homeDir, ".local", "bin", "agy"),
+      join(homeDir, ".gemini", "antigravity-cli", "bin", "agy"),
+      join(homeDir, ".antigravity", "bin", "agy"),
       "/opt/homebrew/bin/agy",
       "/usr/local/bin/agy",
+      ...(platform === "darwin" ? ["/Applications/Antigravity.app/Contents/Resources/app/bin/agy"] : []),
       "agy",
     );
   }
@@ -749,29 +796,57 @@ export function buildAgyUsageExecSpec(bin, platform = process.platform) {
   return { command: bin, args: ["usage", "--json"] };
 }
 
-export async function queryAgyCliUsage(binCandidates, platform = process.platform) {
+export async function queryAgyCliUsage(
+  binCandidates,
+  platform = process.platform,
+  {
+    execImpl = execFileBounded,
+    detectProxyImpl = detectMacSystemProxyEnv,
+    baseEnv = process.env,
+  } = {},
+) {
   const bins = binCandidates ?? await findAgyBinaries(platform);
-  let lastError = null;
-  for (const bin of bins) {
-    try {
-      const spec = buildAgyUsageExecSpec(bin, platform);
-      const { stdout } = await execFileBounded(spec.command, spec.args, {
-        timeout: 12_000,
-        maxBuffer: 1024 * 1024,
-        windowsHide: true,
-      });
-      const json = parseAgyUsageStdout(stdout);
-      if (!json || json.status !== "SUCCESS") {
-        lastError = json?.error || json?.status || "non-success output";
-        continue;
+  const tryBins = async (extraEnv) => {
+    let lastError = null;
+    for (const bin of bins) {
+      try {
+        const spec = buildAgyUsageExecSpec(bin, platform);
+        const { stdout } = await execImpl(spec.command, spec.args, {
+          timeout: 12_000,
+          maxBuffer: 1024 * 1024,
+          windowsHide: true,
+          ...(extraEnv ? { env: { ...baseEnv, ...extraEnv } } : {}),
+        });
+        const json = parseAgyUsageStdout(stdout);
+        if (!json || json.status !== "SUCCESS") {
+          lastError = json?.error || json?.status || "non-success output";
+          continue;
+        }
+        const buckets = normalizeAgyUsagePayload(json);
+        if (buckets.length > 0) {
+          return { status: "connected", binary: bin, accountEmail: extractAccountEmail(json), buckets, error: null };
+        }
+      } catch (err) {
+        lastError = err?.code || err?.message || "exec failed";
       }
-      const buckets = normalizeAgyUsagePayload(json);
-      if (buckets.length > 0) {
-        return { status: "connected", binary: bin, accountEmail: extractAccountEmail(json), buckets, error: null };
-      }
-    } catch (err) {
-      lastError = err?.code || err?.message || "exec failed";
+    }
+    return { status: "unavailable", binary: null, accountEmail: null, buckets: [], error: lastError };
+  };
+
+  const first = await tryBins(null);
+  if (first.status === "connected") return first;
+
+  // On macOS launchd background services, shell proxy vars are omitted even when system proxy is enabled.
+  const hasExplicitProxy = Boolean(
+    baseEnv.HTTPS_PROXY || baseEnv.https_proxy || baseEnv.HTTP_PROXY || baseEnv.http_proxy || baseEnv.ALL_PROXY || baseEnv.all_proxy,
+  );
+  if (platform === "darwin" && !hasExplicitProxy && bins.length > 0) {
+    const sysProxy = await detectProxyImpl(platform);
+    if (sysProxy) {
+      const retried = await tryBins(sysProxy);
+      if (retried.status === "connected") return retried;
+      return { ...retried, error: retried.error || first.error };
     }
   }
-  return { status: "unavailable", binary: null, accountEmail: null, buckets: [], error: lastError };
+  return first;
 }
