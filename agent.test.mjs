@@ -1123,3 +1123,91 @@ test("runWithWatchdog bounds stalled probes and /api/local-status triggers wake 
     await new Promise((r) => srv.close(r));
   }
 });
+
+test("ingest latestAgentVersion triggers immediate auto-upgrade and bypasses stale GitHub CDN via mirror fallback", async () => {
+  // 1. collectSample invokes onRemoteVersion immediately when ingest returns latestAgentVersion
+  let hintedFromIngest = null;
+  const state = {
+    prevModels: [],
+    prevAgyModels: [],
+    agyQuota: { status: "unavailable", binary: null, buckets: [] },
+    lastAgyQuotaMono: performance.now(),
+    serverClockOffsetMs: 0,
+    otelOffset: 0,
+    agyFileSizes: new Map(),
+    transcriptCache: new Map(),
+    historyPct: [],
+    stats: { localDropEvents: 0, agyTurns: 0, agyBytes: 0, geminiRequests: 0, geminiTokens: 0 },
+    sync: { status: "pending", lastSuccessAt: null, lastError: null },
+    latest: null,
+  };
+  await collectSample(state, {
+    member: "Instant-Node",
+    account: "",
+    endpoint: "https://dashboard.example.com/api/family-usage/ingest",
+    token: "fqa_test_token_12345678901234567890123456789012",
+    otelFile: "",
+    demo: false,
+    agyPaths: { conversationDirs: [], brainDirs: [], orcaSessionRoots: [], metaFiles: [] },
+    agyBinaries: [],
+    onRemoteVersion: (ver) => { hintedFromIngest = ver; },
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: async () => ({ accepted: true, serverTime: new Date().toISOString(), latestAgentVersion: "1.2.3" }),
+    }),
+  });
+  assert.equal(hintedFromIngest, "1.2.3");
+
+  // 2. runAutoUpdateCheck uses hintedLatestVersion without calling checkVersionFn
+  let checkCalled = 0;
+  let upgradedTarget = "";
+  let restarted = 0;
+  const immediateRes = await runAutoUpdateCheck({
+    currentVersion: "1.2.2",
+    installDir: "/tmp/agy-demo",
+    hintedLatestVersion: "1.2.3",
+    state: {},
+    checkVersionFn: async () => { checkCalled += 1; return { updateAvailable: false }; },
+    upgradeFn: async (_dir, opts) => { upgradedTarget = opts?.targetVersion || ""; return { ok: true, source: "server" }; },
+    restartFn: async () => { restarted += 1; },
+  });
+  assert.equal(checkCalled, 0);
+  assert.equal(immediateRes.action, "upgraded");
+  assert.equal(upgradedTarget, "1.2.3");
+  assert.equal(restarted, 1);
+
+  // 3. runSelfUpgrade skips stale GitHub CDN version and downloads fresh bundle from mirror
+  const tmpDir = await mkdtemp(join(os.tmpdir(), "agy-mon-mirror-"));
+  try {
+    const up = await runSelfUpgrade(tmpDir, {
+      server: "https://dashboard.example.com",
+      targetVersion: "1.2.3",
+      skipHook: true,
+      repoDir: "",
+      execGit: async () => { throw new Error("skip git"); },
+      fetchImpl: async (url) => {
+        const s = String(url);
+        if (s.includes("raw.githubusercontent.com") && s.includes("version.json")) {
+          return { ok: true, text: async () => '{"version":"1.2.2"}' };
+        }
+        if (s.includes("dashboard.example.com/family-agent/version.json")) {
+          return { ok: true, text: async () => '{"version":"1.2.3"}' };
+        }
+        if (s.includes("dashboard.example.com/family-agent/dashboard.html")) {
+          return { ok: true, text: async () => "<!doctype html><html><body>1.2.3</body></html>" };
+        }
+        if (s.includes("dashboard.example.com/family-agent/")) {
+          return { ok: true, text: async () => "export const ok = true;\n" };
+        }
+        return { ok: false, status: 404, text: async () => "" };
+      },
+    });
+    assert.equal(up.ok, true);
+    assert.equal(up.source, "server");
+    assert.equal(JSON.parse(await readFile(join(tmpDir, "version.json"), "utf8")).version, "1.2.3");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

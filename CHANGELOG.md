@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.2] - 2026-12-13
+
+### Added
+- **30 秒心跳即时推送自动更新**：支持解析 `POST /api/family-usage/ingest` 响应中的可选字段 `latestAgentVersion`，发现远端新版本后当场在 30 秒内触发语法校验与无感重启升级；后台兜底轮询同步缩短至 5 分钟（启动 60 秒后首次检查）。
+- **版本感知防 CDN 旧缓存**：`runSelfUpgrade` 先核对目标源的 `version.json` 是否已达 `targetVersion`，若 GitHub raw 处于 CDN 缓存延迟期，自动回落至已即时更新的远端镜像源下载，消除等待延迟。
+
 ## [1.2.1] - 2026-12-13
 
 ### Fixed

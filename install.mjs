@@ -745,27 +745,57 @@ export async function runSelfUpgrade(
 
     if (source !== "git") {
       const ts = Date.now();
-      for (const file of RUNTIME_FILES) {
-        const urls = [{ src: "github", url: `${GITHUB_RAW_BASE}/${file}?t=${ts}` }];
-        if (serverOrigin) urls.push({ src: "server", url: `${serverOrigin}/family-agent/${file}?t=${ts}` });
-        let saved = false;
-        let lastErr = "";
-        for (const item of urls) {
-          try {
-            const res = await fetchImpl(item.url, { cache: "no-store", signal: AbortSignal.timeout(10_000) });
-            if (res.ok) {
-              await writeFile(join(stageDir, file), await res.text(), "utf8");
-              source = item.src;
-              saved = true;
+      const remotes = [{ src: "github", base: GITHUB_RAW_BASE }];
+      if (serverOrigin) remotes.push({ src: "server", base: `${serverOrigin}/family-agent` });
+
+      let downloadedFrom = "";
+      let lastErr = "";
+      for (const remote of remotes) {
+        try {
+          // Verify version.json first so a stale CDN cache (e.g. GitHub raw) falls back to the fresh mirror
+          const verRes = await fetchImpl(`${remote.base}/version.json?t=${ts}`, { cache: "no-store", signal: AbortSignal.timeout(10_000) });
+          if (!verRes.ok) {
+            lastErr = `${remote.base}/version.json (${verRes.status})`;
+            continue;
+          }
+          const verText = await verRes.text();
+          if (targetVersion) {
+            let remoteVer = "";
+            try {
+              const parsed = JSON.parse(verText);
+              remoteVer = typeof parsed?.version === "string" ? parsed.version.trim().replace(/^v/i, "") : "";
+            } catch {
+              remoteVer = "";
+            }
+            if (!remoteVer || compareSemverLocal(remoteVer, targetVersion) < 0) {
+              lastErr = `${remote.base} still serving v${remoteVer || "unknown"} (< v${targetVersion})`;
+              continue;
+            }
+          }
+          await writeFile(join(stageDir, "version.json"), verText, "utf8");
+
+          let allFilesOk = true;
+          for (const file of RUNTIME_FILES) {
+            if (file === "version.json") continue;
+            const url = `${remote.base}/${file}?t=${ts}`;
+            const res = await fetchImpl(url, { cache: "no-store", signal: AbortSignal.timeout(10_000) });
+            if (!res.ok) {
+              lastErr = `${url} (${res.status})`;
+              allFilesOk = false;
               break;
             }
-            lastErr = `${item.url} (${res.status})`;
-          } catch (err) {
-            lastErr = `${item.url} (${err.message})`;
+            await writeFile(join(stageDir, file), await res.text(), "utf8");
           }
+          if (allFilesOk) {
+            downloadedFrom = remote.src;
+            break;
+          }
+        } catch (err) {
+          lastErr = `${remote.base} (${err.message})`;
         }
-        if (!saved) throw new Error(`下载 ${file} 失败: ${lastErr}`);
       }
+      if (!downloadedFrom) throw new Error(`下载更新失败: ${lastErr}`);
+      source = downloadedFrom;
     }
 
     await verifyRuntimeFiles(stageDir, RUNTIME_FILES);

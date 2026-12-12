@@ -22,8 +22,8 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const GITHUB_VERSION_URL = "https://raw.githubusercontent.com/yxx397/agy-ultra-monitor/main/version.json";
 const VERSION_CACHE_TTL_MS = 10 * 60_000;
 const VERSION_FORCE_MIN_INTERVAL_MS = 3_000;
-const AUTO_UPDATE_INITIAL_DELAY_MS = 90_000;
-const AUTO_UPDATE_INTERVAL_MS = 30 * 60_000;
+const AUTO_UPDATE_INITIAL_DELAY_MS = 60_000;
+const AUTO_UPDATE_INTERVAL_MS = 5 * 60_000;
 const AUTO_UPDATE_FAILURE_COOLDOWN_MS = 30 * 60_000;
 const SAMPLE_WATCHDOG_MS = 25_000;
 
@@ -88,10 +88,16 @@ export async function checkRemoteVersion({
   };
 }
 
+export function parseSemverTag(raw) {
+  const cleaned = typeof raw === "string" ? raw.trim().replace(/^v/i, "") : "";
+  return /^\d+\.\d+\.\d+$/.test(cleaned) ? cleaned : null;
+}
+
 export async function runAutoUpdateCheck({
   currentVersion = readLocalVersion(),
   serverOrigin = "",
   installDir = dirname(defaultAgentConfigPath()),
+  hintedLatestVersion = null,
   checkVersionFn = () => checkRemoteVersion({ currentVersion, serverOrigin }),
   upgradeFn = (dir, opts) => runSelfUpgrade(dir, opts),
   restartFn = (dir) => scheduleAgentRestart(dir),
@@ -99,7 +105,10 @@ export async function runAutoUpdateCheck({
   nowMs = Date.now(),
 } = {}) {
   if (state.upgrading) return { action: "skipped", reason: "in_flight" };
-  const ver = await checkVersionFn();
+  const hinted = parseSemverTag(hintedLatestVersion);
+  const ver = hinted && compareSemver(hinted, currentVersion) > 0
+    ? { current: currentVersion, latest: hinted, updateAvailable: true, source: "ingest" }
+    : await checkVersionFn();
   if (!ver?.updateAvailable || !ver.latest || compareSemver(ver.latest, currentVersion) <= 0) {
     return { action: "up_to_date", version: ver };
   }
@@ -448,6 +457,9 @@ export async function collectSample(state, opts) {
     };
     state.sync = publicSync;
     snapshot.sync = { ...publicSync };
+    if (syncResult.latestAgentVersion && typeof opts.onRemoteVersion === "function") {
+      void Promise.resolve(opts.onRemoteVersion(syncResult.latestAgentVersion)).catch(() => {});
+    }
   }
 
   state.latest = snapshot;
@@ -504,16 +516,17 @@ async function pushRemoteSnapshot(endpoint, token, snapshot, intervalDelta) {
     const bodyData = await res.json().catch(() => null);
     const serverMs = parseServerTimeMs(bodyData, res.headers?.get?.("date"));
     const clockOffsetMs = serverMs !== null ? serverMs - localAfterMs : null;
+    const latestAgentVersion = parseSemverTag(bodyData?.latestAgentVersion);
     if (!res.ok) {
       const msg = `HTTP ${res.status}`;
       console.warn(`[agy-monitor] Remote ingest returned ${msg}`);
-      return { status: "error", lastSuccessAt: null, lastError: msg, clockOffsetMs };
+      return { status: "error", lastSuccessAt: null, lastError: msg, clockOffsetMs, latestAgentVersion };
     }
     const successIso = serverMs !== null ? new Date(serverMs).toISOString() : new Date(localAfterMs).toISOString();
-    return { status: "ok", lastSuccessAt: successIso, lastError: null, clockOffsetMs };
+    return { status: "ok", lastSuccessAt: successIso, lastError: null, clockOffsetMs, latestAgentVersion };
   } catch (err) {
     console.warn(`[agy-monitor] Remote ingest unreachable: ${err.message}`);
-    return { status: "error", lastSuccessAt: null, lastError: err.message, clockOffsetMs: null };
+    return { status: "error", lastSuccessAt: null, lastError: err.message, clockOffsetMs: null, latestAgentVersion: null };
   }
 }
 
@@ -821,6 +834,33 @@ async function main() {
     else process.exit(0);
   };
 
+  const triggerAutoUpdate = (hintedLatestVersion = null) => {
+    if (stopped || opts.demo) return Promise.resolve();
+    const currentVersion = readLocalVersion();
+    if (hintedLatestVersion && compareSemver(hintedLatestVersion, currentVersion) <= 0) {
+      return Promise.resolve();
+    }
+    return runAutoUpdateCheck({
+      currentVersion,
+      serverOrigin: state.serverOrigin || "",
+      installDir,
+      hintedLatestVersion,
+      state,
+      restartFn: async (dir) => {
+        stopped = true;
+        if (timer) clearTimeout(timer);
+        if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
+        await scheduleAgentRestart(dir);
+      },
+    }).catch((err) => {
+      console.warn(`[agy-monitor] Auto-update check error: ${err?.message || err}`);
+    });
+  };
+
+  if (!opts.demo) {
+    opts.onRemoteVersion = (latestVer) => triggerAutoUpdate(latestVer);
+  }
+
   const runBoundedSample = async () => {
     if (stopped) return;
     if (sampleInFlight && Date.now() - lastSampleStartMs < SAMPLE_WATCHDOG_MS + 5_000) return;
@@ -890,20 +930,7 @@ async function main() {
       autoUpdateTimer = setTimeout(async () => {
         if (stopped) return;
         try {
-          await runAutoUpdateCheck({
-            currentVersion: readLocalVersion(),
-            serverOrigin: state.serverOrigin || "",
-            installDir,
-            state,
-            restartFn: async (dir) => {
-              stopped = true;
-              if (timer) clearTimeout(timer);
-              if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
-              await scheduleAgentRestart(dir);
-            },
-          });
-        } catch (err) {
-          console.warn(`[agy-monitor] Auto-update check error: ${err?.message || err}`);
+          await triggerAutoUpdate(null);
         } finally {
           scheduleAutoUpdate(AUTO_UPDATE_INTERVAL_MS);
         }

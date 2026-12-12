@@ -32,5 +32,5 @@
    - Linux/WSL2 下 `execFile` 默认 `SIGTERM` 可能被派生子进程继承 stdout/stderr 管道阻塞，因此子进程执行必须带 `killSignal: "SIGKILL"` + 独立硬超时；本地 HTTP RPC 需监听 `close`/`error` + 独立定时器；采样主循环必须套**顶层看门狗超时**（`runWithWatchdog`）并采用单飞递归 `setTimeout`，绝不能让一次挂起永久终止定时上报。
    - 宿主机休眠唤醒后用户立即打开 `127.0.0.1:4318` 时，`/api/local-status` 检测到缓存数据陈旧应立刻异步触发一次即时采样，避免用户盯着「56 分钟前」干等。
 4. **自动更新防炸与版本门禁**：
-   - 后台自动更新默认开启（启动 90 秒后首次检查，之后每 30 分钟检查一次），升级文件必须先落入临时暂存目录，逐一校验 `version.json`、`dashboard.html` 与全部 `.mjs`（`node --check`）后再原子 `rename` 替换；同一版本失败自动冷却 30 分钟，避免网络异常引发重启死循环。
+   - 后台自动更新默认开启（配对模式下随 30 秒心跳响应里的 `latestAgentVersion` 即时触发 ≤30 秒升级；兜底定时检查启动 60 秒后首次执行、之后每 5 分钟一次），升级文件必须先落入临时暂存目录，先校验下载源的 `version.json >= targetVersion` 防 CDN 旧缓存，再逐一校验 `version.json`、`dashboard.html` 与全部 `.mjs`（`node --check`）后原子 `rename` 替换；同一版本失败自动冷却 30 分钟，避免网络异常引发重启死循环。
    - 每次发版必须同步更新 `version.json`、`package.json`、`README.md`、`CHANGELOG.md`，先通过 `npm run check` 与 `npm test`，打 tag 推送后再执行 `gh release create vX.Y.Z --latest` 同步更新 GitHub Releases 栏。

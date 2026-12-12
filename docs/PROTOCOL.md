@@ -104,5 +104,16 @@ Content-Type: application/json
 ```
 
 ### 响应
-- `200 OK`：服务端已落库并校验幂等键；
+- `200 OK`：服务端已落库并校验幂等键；支持可选返回：
+  ```json
+  {
+    "accepted": true,
+    "duplicate": false,
+    "stale": false,
+    "serverTime": "2026-12-12T16:55:00.000Z",
+    "latestAgentVersion": "1.2.2"
+  }
+  ```
+  - `serverTime`（可选）：服务端 UTC 时间，用于自动校准 WSL2 / 休眠慢钟偏移；
+  - `latestAgentVersion`（可选）：服务端宣告的最新客户端语义版本号，客户端在 30 秒心跳中检测到更新后将立即触发校验与无感热更新。
 - `401 / 403`：设备令牌已被管理员停用或吊销，本机看板仍可正常离线查看。

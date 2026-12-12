@@ -7,7 +7,7 @@
 ![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-2E7D32)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0-0284C7)
 ![License: MIT](https://img.shields.io/badge/license-MIT-64748B)
-![Version](https://img.shields.io/badge/version-v1.2.1-111827)
+![Version](https://img.shields.io/badge/version-v1.2.2-111827)
 
 ![Agy Ultra Monitor 本机看板预览](docs/preview.png)
 
@@ -50,7 +50,7 @@ node install.mjs
 | 操作 | 命令 |
 | :--- | :--- |
 | **查看本机看板** | 浏览器打开 `http://127.0.0.1:4318` |
-| **自动 / 手动无感更新** | 后台每 30 分钟自动检测 GitHub 新版本并校验后无感升级重启；也可随时在 `http://127.0.0.1:4318` 点击右上角 **「检查更新 / 升级」** 立即触发 |
+| **自动 / 手动无感更新** | 配对模式下每次 30 秒心跳随服务端下发的 `latestAgentVersion` 实时触发无感升级（≤30 秒到位），纯本机模式每 5 分钟自动检测 GitHub 新版本；也可随时在 `http://127.0.0.1:4318` 点击右上角 **「检查更新 / 升级」** |
 | **多账号锁定（可选）** | 如果本机登录过多个 Google 账号，安装时追加 `--account member@example.com` 仅统计指定账号 |
 | **彻底卸载** | 打开 `http://127.0.0.1:4318` 点击右上角 **「卸载本机服务」**，或终端执行 `node ~/.agy-ultra-monitor/install.mjs --uninstall`（Windows：`node "$HOME\.agy-ultra-monitor\install.mjs" --uninstall`） |
 
