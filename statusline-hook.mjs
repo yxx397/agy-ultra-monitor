@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -125,9 +125,28 @@ export function recordStatuslinePayload(
   state.daily = Object.fromEntries(dayEntries);
 
   mkdirSync(agentDir, { recursive: true, mode: 0o700 });
-  const tmpPath = `${telemetryPath}.${process.pid}.tmp`;
-  writeFileSync(tmpPath, JSON.stringify(state), { encoding: "utf8", mode: 0o600 });
-  renameSync(tmpPath, telemetryPath);
+  const tmpPath = `${telemetryPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    writeFileSync(tmpPath, JSON.stringify(state), { encoding: "utf8", mode: 0o600 });
+    let renamed = false;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        renameSync(tmpPath, telemetryPath);
+        renamed = true;
+        break;
+      } catch (err) {
+        if ((err?.code === "EPERM" || err?.code === "EBUSY") && attempt < 2) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!renamed) throw new Error("rename failed");
+  } catch {
+    try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    return { recorded: false, reason: "write_failed" };
+  }
 
   return { recorded: true, tokensDelta, email: state.lastEmail };
 }

@@ -6,7 +6,7 @@ import os from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { stdin, stdout } from "node:process";
 import { createInterface } from "node:readline/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -265,7 +265,7 @@ async function detectLocalAccount(probeModulePath, installDir) {
     if (cachedEmail.includes("@")) return cachedEmail;
   }
   try {
-    const probe = await import(new URL(`file://${resolve(probeModulePath)}`).href);
+    const probe = await import(pathToFileURL(resolve(probeModulePath)).href);
     const agyQuota = await probe.queryAgyCliUsage();
     if (agyQuota?.accountEmail) return agyQuota.accountEmail;
     const procs = await probe.discoverAntigravityProcesses();
@@ -335,7 +335,53 @@ async function installMacLaunchd(installDir) {
   return { mode: "launchd", target: plistPath };
 }
 
+export function buildSystemdService({ nodePath, agentPath, pathEnv = "", proxyEnv = {} }) {
+  const mergedPath = [pathEnv, join(os.homedir(), ".local", "bin"), "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    .filter(Boolean)
+    .join(":");
+  const escapeSystemdVal = (v) => String(v).replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+  const safeProxy = pickSafeProxyEnv(proxyEnv);
+  const envLines = [
+    `Environment="PATH=${escapeSystemdVal(mergedPath)}"`,
+    ...Object.entries(safeProxy).map(([k, v]) => `Environment="${escapeSystemdVal(k)}=${escapeSystemdVal(v)}"`),
+  ];
+  return [
+    "[Unit]",
+    "Description=Agy Ultra Monitor",
+    "After=network-online.target",
+    "",
+    "[Service]",
+    `ExecStart="${escapeSystemdVal(nodePath)}" "${escapeSystemdVal(agentPath)}"`,
+    ...envLines,
+    "Restart=always",
+    "RestartSec=10",
+    "",
+    "[Install]",
+    "WantedBy=default.target",
+    "",
+  ].join("\n");
+}
+
+async function stopRecordedAgentProcess(installDir) {
+  const pidPath = join(installDir, "agent.pid");
+  try {
+    const raw = (await readFile(pidPath, "utf8")).trim();
+    const pid = Number.parseInt(raw, 10);
+    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+      try {
+        process.kill(pid, "SIGTERM");
+        await new Promise((r) => setTimeout(r, 400));
+      } catch {
+        // Already exited or not permitted
+      }
+    }
+  } catch {
+    // No pid file present
+  }
+}
+
 async function installWindowsBackground(installDir) {
+  await stopRecordedAgentProcess(installDir);
   const vbsPath = join(installDir, "start-hidden.vbs");
   await writeFile(vbsPath, buildWindowsVbs(process.execPath, join(installDir, "agent.mjs")), "utf8");
 
@@ -370,26 +416,24 @@ async function installLinuxBackground(installDir) {
   const systemdDir = join(os.homedir(), ".config", "systemd", "user");
   const servicePath = join(systemdDir, "agy-ultra-monitor.service");
   await mkdir(systemdDir, { recursive: true });
-  await writeFile(servicePath, [
-    "[Unit]",
-    "Description=Agy Ultra Monitor",
-    "After=network-online.target",
-    "",
-    "[Service]",
-    `ExecStart=${process.execPath} ${join(installDir, "agent.mjs")}`,
-    "Restart=always",
-    "RestartSec=10",
-    "",
-    "[Install]",
-    "WantedBy=default.target",
-    "",
-  ].join("\n"), "utf8");
+  await writeFile(
+    servicePath,
+    buildSystemdService({
+      nodePath: process.execPath,
+      agentPath: join(installDir, "agent.mjs"),
+      pathEnv: process.env.PATH || "",
+      proxyEnv: process.env,
+    }),
+    "utf8",
+  );
 
   try {
     await execFileAsync("systemctl", ["--user", "daemon-reload"]);
     await execFileAsync("systemctl", ["--user", "enable", "--now", "agy-ultra-monitor.service"]);
+    await execFileAsync("systemctl", ["--user", "restart", "agy-ultra-monitor.service"]).catch(() => {});
     return { mode: "systemd-user", target: servicePath };
   } catch {
+    await stopRecordedAgentProcess(installDir);
     spawn(process.execPath, [join(installDir, "agent.mjs")], { detached: true, stdio: "ignore" }).unref();
     return { mode: "linux-detached", target: join(installDir, "agent.mjs") };
   }
@@ -469,9 +513,10 @@ export async function restoreAgyStatuslineHook(
 export async function runUninstaller(installDir = join(os.homedir(), ".agy-ultra-monitor"), { fromSelf = false } = {}) {
   await restoreAgyStatuslineHook(installDir).catch(() => {});
   if (process.platform === "darwin") {
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    if (!fromSelf) await stopRecordedAgentProcess(installDir);
     await rm(join(os.homedir(), "Library", "LaunchAgents", "com.agy-ultra-monitor.agent.plist"), { force: true });
     await rm(installDir, { recursive: true, force: true });
-    const uid = typeof process.getuid === "function" ? process.getuid() : null;
     if (uid !== null) {
       await execFileAsync("launchctl", ["bootout", `gui/${uid}/com.agy-ultra-monitor.agent`]).catch(() => {});
     }
@@ -487,17 +532,23 @@ export async function runUninstaller(installDir = join(os.homedir(), ".agy-ultra
         windowsHide: true,
       }).unref();
     } else {
+      await stopRecordedAgentProcess(installDir);
+      const safeMatch = installDir.replaceAll("'", "''");
       await execFileAsync("powershell", [
         "-NoProfile",
+        "-NonInteractive",
         "-Command",
-        "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object { $_.CommandLine -like '*.agy-ultra-monitor*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }",
+        `Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -like '*${safeMatch}*' -or $_.CommandLine -like '*.agy-ultra-monitor*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }`,
       ], { windowsHide: true }).catch(() => {});
       await rm(installDir, { recursive: true, force: true });
     }
   } else {
-    await rm(join(os.homedir(), ".config", "systemd", "user", "agy-ultra-monitor.service"), { force: true });
-    await rm(installDir, { recursive: true, force: true });
+    // Stop service BEFORE deleting unit file so systemd can unload and terminate the process cleanly
     await execFileAsync("systemctl", ["--user", "disable", "--now", "agy-ultra-monitor.service"]).catch(() => {});
+    if (!fromSelf) await stopRecordedAgentProcess(installDir);
+    await rm(join(os.homedir(), ".config", "systemd", "user", "agy-ultra-monitor.service"), { force: true });
+    await execFileAsync("systemctl", ["--user", "daemon-reload"]).catch(() => {});
+    await rm(installDir, { recursive: true, force: true });
   }
   return { uninstalled: true, dir: installDir };
 }
@@ -591,8 +642,9 @@ export async function runInstaller(opts = parseInstallArgs(), helpers = {}) {
 
   const savedAccount = typeof existingConfig?.account === "string" ? existingConfig.account.trim().toLowerCase() : "";
   const detectedEmail = opts.account || savedAccount || await detectLocalAccount(join(opts.dir, "probe.mjs"), opts.dir);
-  const cleanHost = os.hostname().replace(/\.local$/i, "").trim();
-  const deviceName = opts.member || (canReuseExisting && typeof existingConfig?.member === "string" && existingConfig.member.trim()) || cleanHost || "本机设备";
+  const cleanHost = os.hostname().replace(/\.local$/i, "").replace(/[\0\r\n]+/g, " ").trim();
+  const rawDeviceName = opts.member || (canReuseExisting && typeof existingConfig?.member === "string" && existingConfig.member.trim()) || cleanHost || "本机设备";
+  const deviceName = rawDeviceName.replace(/[\0\r\n]+/g, " ").trim().slice(0, 60) || "本机设备";
 
   let token = isLocalOnly ? "" : (opts.memberToken || (canReuseExisting ? existingConfig.token.trim() : ""));
   let remark = deviceName;
@@ -800,8 +852,42 @@ export async function runSelfUpgrade(
 
     await verifyRuntimeFiles(stageDir, RUNTIME_FILES);
 
-    for (const file of RUNTIME_FILES) {
-      await rename(join(stageDir, file), join(installDir, file));
+    const backupDir = join(installDir, `.upgrade-backup-${process.pid}-${Date.now()}`);
+    await mkdir(backupDir, { recursive: true, mode: 0o700 });
+    const replaced = [];
+    try {
+      for (const file of RUNTIME_FILES) {
+        const dest = join(installDir, file);
+        if (existsSync(dest)) {
+          await copyFile(dest, join(backupDir, file));
+        }
+        let moved = false;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            await rename(join(stageDir, file), dest);
+            moved = true;
+            break;
+          } catch (err) {
+            if ((err?.code === "EPERM" || err?.code === "EBUSY") && attempt < 2) {
+              await new Promise((r) => setTimeout(r, 80));
+              continue;
+            }
+            throw err;
+          }
+        }
+        if (moved) replaced.push(file);
+      }
+    } catch (swapErr) {
+      // Roll back partially replaced files so runtime stays consistent
+      for (const file of replaced) {
+        const bak = join(backupDir, file);
+        if (existsSync(bak)) {
+          await copyFile(bak, join(installDir, file)).catch(() => {});
+        }
+      }
+      throw swapErr;
+    } finally {
+      await rm(backupDir, { recursive: true, force: true }).catch(() => {});
     }
   } finally {
     await rm(stageDir, { recursive: true, force: true }).catch(() => {});
@@ -824,6 +910,38 @@ export async function runSelfUpgrade(
 
   if (!skipHook) {
     await configureAgyStatuslineHook(installDir).catch(() => {});
+    // Keep existing service descriptor (PATH / /usr/sbin / ExecStart quoting) up to date across hot upgrades
+    if (process.platform === "darwin") {
+      const plistPath = join(os.homedir(), "Library", "LaunchAgents", "com.agy-ultra-monitor.agent.plist");
+      if (existsSync(plistPath)) {
+        await writeFile(
+          plistPath,
+          buildLaunchdPlist({
+            nodePath: process.execPath,
+            agentPath: join(installDir, "agent.mjs"),
+            logPath: join(installDir, "agent.log"),
+            pathEnv: process.env.PATH || "",
+            proxyEnv: process.env,
+          }),
+          "utf8",
+        ).catch(() => {});
+      }
+    } else if (process.platform !== "win32") {
+      const servicePath = join(os.homedir(), ".config", "systemd", "user", "agy-ultra-monitor.service");
+      if (existsSync(servicePath)) {
+        await writeFile(
+          servicePath,
+          buildSystemdService({
+            nodePath: process.execPath,
+            agentPath: join(installDir, "agent.mjs"),
+            pathEnv: process.env.PATH || "",
+            proxyEnv: process.env,
+          }),
+          "utf8",
+        ).catch(() => {});
+        await execFileAsync("systemctl", ["--user", "daemon-reload"]).catch(() => {});
+      }
+    }
   }
 
   return { ok: true, source, updatedCommits, repoDir: resolvedRepoDir || null, server: serverOrigin };
@@ -831,18 +949,34 @@ export async function runSelfUpgrade(
 
 export async function scheduleAgentRestart(installDir = join(os.homedir(), ".agy-ultra-monitor")) {
   const agentPath = join(installDir, "agent.mjs");
+  const respawnDelayedUnix = () => {
+    spawn("sh", ["-c", 'sleep 1; exec "$0" "$1"', process.execPath, agentPath], {
+      detached: true,
+      stdio: "ignore",
+    }).unref();
+    process.exit(0);
+  };
   if (process.platform === "darwin") {
     const uid = typeof process.getuid === "function" ? process.getuid() : null;
-    if (uid !== null) {
+    const plistPath = join(os.homedir(), "Library", "LaunchAgents", "com.agy-ultra-monitor.agent.plist");
+    if (uid !== null && existsSync(plistPath)) {
       try {
-        await execFileAsync("launchctl", ["kickstart", "-k", `gui/${uid}/com.agy-ultra-monitor.agent`]);
-        return { mode: "launchd-kickstart" };
+        await execFileAsync("launchctl", ["bootout", `gui/${uid}/com.agy-ultra-monitor.agent`]).catch(() => {});
+        await execFileAsync("launchctl", ["bootstrap", `gui/${uid}`, plistPath]);
+        // Safety exit if current process was started manually outside launchd
+        setTimeout(() => process.exit(0), 1200).unref();
+        return { mode: "launchd-bootstrap" };
       } catch {
-        // Not running under launchd; fall through to detached respawn
+        try {
+          await execFileAsync("launchctl", ["kickstart", "-k", `gui/${uid}/com.agy-ultra-monitor.agent`]);
+          setTimeout(() => process.exit(0), 1200).unref();
+          return { mode: "launchd-kickstart" };
+        } catch {
+          // Fall through to detached respawn
+        }
       }
     }
-    spawn(process.execPath, [agentPath], { detached: true, stdio: "ignore" }).unref();
-    process.exit(0);
+    respawnDelayedUnix();
   }
   if (process.platform === "win32") {
     const vbsPath = join(installDir, "start-hidden.vbs");
@@ -855,11 +989,12 @@ export async function scheduleAgentRestart(installDir = join(os.homedir(), ".agy
     process.exit(0);
   }
   try {
+    await execFileAsync("systemctl", ["--user", "daemon-reload"]).catch(() => {});
     await execFileAsync("systemctl", ["--user", "restart", "agy-ultra-monitor.service"]);
+    setTimeout(() => process.exit(0), 1200).unref();
     return { mode: "systemd-restart" };
   } catch {
-    spawn(process.execPath, [agentPath], { detached: true, stdio: "ignore" }).unref();
-    process.exit(0);
+    respawnDelayedUnix();
   }
 }
 

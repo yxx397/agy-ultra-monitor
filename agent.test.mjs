@@ -20,7 +20,7 @@ import {
   readGeminiTelemetryDelta,
 } from "./probe.mjs";
 import { buildIdempotencyKey, checkRemoteVersion, collectSample, compareSemver, getCalibratedNowIso, isAllowedLoopbackHost, overlayLiveHookTelemetry, parseArgs, parseServerTimeMs, readLocalVersion, resolveIngestEndpoint, runAutoUpdateCheck, runWithWatchdog, startUiServer } from "./agent.mjs";
-import { assertSafeInstallDir, buildLaunchdPlist, buildWindowsVbs, configureAgyStatuslineHook, decodePairingCode, encodePairingCode, isValidPairingCodeFormat, normalizePairingCode, pickSafeProxyEnv, resolveServerOrigin, restoreAgyStatuslineHook, runInstaller, runSelfUpgrade, syncRepoBeforeInstall } from "./install.mjs";
+import { assertSafeInstallDir, buildLaunchdPlist, buildSystemdService, buildWindowsVbs, configureAgyStatuslineHook, decodePairingCode, encodePairingCode, isValidPairingCodeFormat, normalizePairingCode, pickSafeProxyEnv, resolveServerOrigin, restoreAgyStatuslineHook, runInstaller, runSelfUpgrade, syncRepoBeforeInstall } from "./install.mjs";
 import { isSafeUpstreamFile, recordStatuslinePayload } from "./statusline-hook.mjs";
 
 test("parseProcessLine extracts pid, csrf_token and hinted port", () => {
@@ -54,8 +54,8 @@ test("normalizeQuotaResponse maps fraction and percentage consistently", () => {
     },
   });
   assert.deepEqual(models, [
-    { modelId: "gemini-2.5-pro", label: "Gemini 2.5 Pro", remainingPct: 68.4, usedPct: 31.6, resetAt: "2026-12-10T18:00:00Z" },
-    { modelId: "claude-sonnet-4.5", label: "Claude Sonnet 4.5", remainingPct: 64, usedPct: 36, resetAt: "2026-12-10T18:00:00Z" },
+    { modelId: "gemini-2.5-pro", label: "Gemini 2.5 Pro", remainingPct: 68.4, usedPct: 31.6, resetAt: "2026-12-10T18:00:00.000Z" },
+    { modelId: "claude-sonnet-4.5", label: "Claude Sonnet 4.5", remainingPct: 64, usedPct: 36, resetAt: "2026-12-10T18:00:00.000Z" },
   ]);
   const grouped = normalizeQuotaResponse({
     groups: [
@@ -162,15 +162,23 @@ test("normalizeAgyUsagePayload parses official agy usage --json groups in canoni
 test("buildAgyUsageExecSpec routes Windows .cmd shims through cmd.exe", () => {
   assert.deepEqual(buildAgyUsageExecSpec("C:\\Users\\a\\AppData\\Roaming\\npm\\agy.cmd", "win32"), {
     command: "cmd.exe",
-    args: ["/d", "/s", "/c", "C:\\Users\\a\\AppData\\Roaming\\npm\\agy.cmd", "usage", "--json"],
+    args: ["/d", "/s", "/c", "C:\\Users\\a\\AppData\\Roaming\\npm\\agy.cmd usage --json"],
+    windowsVerbatimArguments: false,
+  });
+  assert.deepEqual(buildAgyUsageExecSpec("C:\\Users\\John Doe\\AppData\\Roaming\\npm\\agy.cmd", "win32"), {
+    command: "cmd.exe",
+    args: ["/d", "/s", "/c", '"C:\\Users\\John Doe\\AppData\\Roaming\\npm\\agy.cmd" usage --json'],
+    windowsVerbatimArguments: true,
   });
   assert.deepEqual(buildAgyUsageExecSpec("C:\\Users\\a\\.local\\bin\\agy.exe", "win32"), {
     command: "C:\\Users\\a\\.local\\bin\\agy.exe",
     args: ["usage", "--json"],
+    windowsVerbatimArguments: false,
   });
   assert.deepEqual(buildAgyUsageExecSpec("/Users/alice/.local/bin/agy", "darwin"), {
     command: "/Users/alice/.local/bin/agy",
     args: ["usage", "--json"],
+    windowsVerbatimArguments: false,
   });
 });
 
@@ -247,7 +255,7 @@ test("probeAgyCliActivity tracks metadata size deltas without reading file conte
 test("local dashboard server serves HTML and live snapshot JSON", async () => {
   const opts = parseArgs(["--demo", "--member", "测试成员", "--ui-port", "0"], {});
   opts.endpoint = "http://127.0.0.1:9/never-call";
-  opts.token = "fqa_never_send_in_demo_mode_1234567890";
+  opts.token = "fqa_test_never_send_in_demo_mode_1234567890";
   const state = {
     prevModels: [],
     otelOffset: 0,
@@ -341,7 +349,7 @@ test("install.mjs decodes self-contained agp_ pairing codes, supports blank-Ente
         res.writeHead(201, { "Content-Type": "application/json" });
         res.end(JSON.stringify({
           member: { id: "m1", remark: "al*** · Laptop", accountEmailMasked: "al***@example.com", channel: "agy" },
-          token: "fqa_zero_touch_enrolled_token_1234567890",
+          token: "fqa_test_zero_touch_enrolled_token_1234567890",
           reused: false,
         }));
       });
@@ -353,7 +361,7 @@ test("install.mjs decodes self-contained agp_ pairing codes, supports blank-Ente
   const installDir = await mkdtemp(join(os.tmpdir(), "agy-mon-install-"));
   try {
     const { port } = mockServer.address();
-    const rawKey = "famj_group_secret_123456789012345678901234";
+    const rawKey = "famj_test_group_secret_12345678901234567890";
     const bundledCode = encodePairingCode(`http://127.0.0.1:${port}`, rawKey);
     assert.ok(bundledCode.startsWith("agp_"));
     assert.equal(isValidPairingCodeFormat(bundledCode), true);
@@ -380,7 +388,7 @@ test("install.mjs decodes self-contained agp_ pairing codes, supports blank-Ente
     assert.equal(res.server, `http://127.0.0.1:${port}`);
 
     const written = JSON.parse(await readFile(join(installDir, "config.json"), "utf8"));
-    assert.equal(written.token, "fqa_zero_touch_enrolled_token_1234567890");
+    assert.equal(written.token, "fqa_test_zero_touch_enrolled_token_1234567890");
     assert.equal(written.endpoint, `http://127.0.0.1:${port}/api/family-usage/ingest`);
     await access(join(installDir, "install.mjs"));
 
@@ -1220,6 +1228,79 @@ test("ingest latestAgentVersion triggers immediate auto-upgrade and bypasses sta
     assert.equal(up.ok, true);
     assert.equal(up.source, "server");
     assert.equal(JSON.parse(await readFile(join(tmpDir, "version.json"), "utf8")).version, "1.2.3");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v1.2.4 audit fixes: quota sanitization, remainingPct=1, incremental transcript offset, foreign overlay filter, IPv6 proxy, systemd quoting", async () => {
+  // 1. remainingPct: 1 must stay 1% (not 100%), max 16 items, invalid resetAt -> null, empty label fallback
+  const many = Array.from({ length: 20 }, (_, i) => ({
+    label: i === 0 ? "" : `Model ${i}`,
+    modelId: `m-${i}`,
+    remainingPct: i === 0 ? 1 : 50,
+    resetTime: i === 0 ? "not-a-date" : "2026-12-13T10:00:00+08:00",
+  }));
+  const normalized = normalizeQuotaResponse({ quotas: many });
+  assert.equal(normalized.length, 16);
+  assert.equal(normalized[0].remainingPct, 1);
+  assert.equal(normalized[0].usedPct, 99);
+  assert.equal(normalized[0].label, "m-0");
+  assert.equal(normalized[0].resetAt, null);
+  assert.equal(normalized[1].resetAt, "2026-12-13T02:00:00.000Z");
+
+  // 2. normalizeAgyUsagePayload converts empty groupName to null (passes safeText.nullable)
+  const emptyGroupBuckets = normalizeAgyUsagePayload({
+    groups: [{ name: "", buckets: [{ id: "g1", window: "5h", remaining_fraction: 0.5, reset_time: "" }] }],
+  });
+  assert.equal(emptyGroupBuckets[0].groupName, null);
+  assert.equal(emptyGroupBuckets[0].resetAt, null);
+
+  // 3. IPv6 proxy host gets brackets and parseListeningPorts handles 0.0.0.0 / [::]
+  const v6Proxy = parseMacSystemProxy("HTTPSEnable : 1\nHTTPSProxy : ::1\nHTTPSPort : 7890\n");
+  assert.deepEqual(v6Proxy, { HTTPS_PROXY: "http://[::1]:7890" });
+  assert.deepEqual(parseListeningPorts("node 1 u 1u IPv4 0 0t0 TCP 0.0.0.0:4318 (LISTEN)\nnode 1 u 2u IPv6 0 0t0 TCP [::]:4319 (LISTEN)"), [4318, 4319]);
+
+  // 4. buildSystemdService quotes paths with spaces and injects PATH + safe proxy
+  const unit = buildSystemdService({
+    nodePath: "/opt/my node/bin/node",
+    agentPath: "/tmp/my dir/agent.mjs",
+    pathEnv: "/usr/bin",
+    proxyEnv: { HTTPS_PROXY: "http://127.0.0.1:7890" },
+  });
+  assert.ok(unit.includes('ExecStart="/opt/my node/bin/node" "/tmp/my dir/agent.mjs"'));
+  assert.ok(unit.includes('Environment="HTTPS_PROXY=http://127.0.0.1:7890"'));
+
+  // 5. overlayLiveHookTelemetry ignores foreign account telemetry when expectedAccount is bound
+  const tmpDir = await mkdtemp(join(os.tmpdir(), "agy-mon-audit-"));
+  try {
+    const telPath = join(tmpDir, "agy-telemetry.json");
+    await writeFile(telPath, JSON.stringify({
+      lastEmail: "foreign@example.com",
+      daily: { "2026-12-13": { totalTokens: 888_000 } },
+    }), "utf8");
+    const baseSnap = {
+      familyAccount: "family@example.com",
+      agyCli: { accountEmail: null, dailyActivity30: [{ date: "2026-12-13", sessions: 1, bytes: 0, tokens: 100 }] },
+      stats: { agyHookTokens: 100 },
+    };
+    const filtered = overlayLiveHookTelemetry(baseSnap, telPath, "family@example.com");
+    assert.equal(filtered.agyCli.dailyActivity30[0].tokens, 100);
+    assert.equal(filtered.agyCli.accountEmail, null);
+
+    // 6. probeAgyTranscriptTokens reads appended JSONL lines incrementally via byte offset
+    const { mkdir } = await import("node:fs/promises");
+    const convLogDir = join(tmpDir, "brain", "conv-inc", ".system_generated", "logs");
+    await mkdir(convLogDir, { recursive: true });
+    const tFile = join(convLogDir, "transcript.jsonl");
+    const now = new Date("2026-12-13T04:00:00Z");
+    await writeFile(tFile, `${JSON.stringify({ created_at: "2026-12-13T01:00:00Z", input_tokens: 1000, output_tokens: 500, cache_read_tokens: 500 })}\n`, "utf8");
+    const paths = { conversationDirs: [], brainDirs: [join(tmpDir, "brain")], orcaSessionRoots: [], metaFiles: [] };
+    const r1 = await probeAgyTranscriptTokens(paths, new Map(), now);
+    assert.equal(r1.daily["2026-12-13"].totalTokens, 2000);
+    await appendFile(tFile, `${JSON.stringify({ created_at: "2026-12-13T02:00:00Z", input_tokens: 3000, output_tokens: 1000, cache_read_tokens: 0 })}\n`, "utf8");
+    const r2 = await probeAgyTranscriptTokens(paths, r1.nextCache, now);
+    assert.equal(r2.daily["2026-12-13"].totalTokens, 6000);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

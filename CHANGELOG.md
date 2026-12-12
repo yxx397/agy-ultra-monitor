@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.4] - 2026-12-13
+
+### Fixed
+- **全链路契约与跨时区一致性**：`probeAgyCliActivity` 统一使用北京时间日期桶并避免夏令时跳日，彻底修复非东八区/WSL UTC 机器当日 Token 丢失；客户端所有配额模型截断至 ≤16 项、规范化空字段与 `resetAt` ISO 格式，杜绝触发服务端 400 丢包。
+- **性能与增量解析优化**：`probeAgyTranscriptTokens` 跳过 35 天前陈旧会话并按字节偏移增量读取追加日志，大幅降低大对话文件的 CPU/IO 开销；`queryAntigravityQuota` 并发探测多端口并支持 IPv6 `::1` 与 `0.0.0.0` 监听；修复 `remainingPct: 1` 被误乘 100 的缺陷。
+- **跨平台安装 / 升级 / 卸载全闭环**：修复 Windows `detectLocalAccount` `file://` URL 动态导入失败、Windows 每 30 秒 PowerShell 弹窗、带空格 `.cmd` 路径执行、IPv6 系统代理方括号；热更新同步刷新 macOS `launchd` plist 与 Linux `systemd` unit（含引号与环境变量）、替换失败自动回滚、重启前先释放 4318 端口并按 `agent.pid` 防双进程漂移；Linux 卸载先停服务再删 unit。
+- **时钟、异账号与安全扫描加固**：`staleThresholdMs` 改用单调时钟防快钟风暴上报；失败上报保留上次 `lastSuccessAt`；启动时固化运行版本号防自锁；`overlayLiveHookTelemetry` 与 `agy CLI` 补齐异账号过滤；`dashboard.html` 适配手机顶栏折行、修复非法日期 `NaN` 并在后台自动更新重启后自动刷新；`scripts/check.mjs` 修复 `base64url` 密钥正则与 Node 20.0 兼容。
+
 ## [1.2.3] - 2026-12-13
 
 ### Fixed

@@ -55,10 +55,10 @@
       border-bottom: 1px solid var(--rule);
     }
     .topbar-inner {
-      max-width: 1080px; margin: 0 auto; padding: 0 20px; height: 58px;
-      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      max-width: 1080px; margin: 0 auto; padding: 10px 20px; min-height: 58px;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px 12px; flex-wrap: wrap;
     }
-    .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; color: var(--ink); }
+    .brand { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 700; font-size: 15px; color: var(--ink); }
     .brand-mark {
       width: 26px; height: 26px; border-radius: 8px;
       background: linear-gradient(135deg, var(--cobalt), var(--azure) 55%, var(--jade));
@@ -75,7 +75,7 @@
       padding: 3px 8px; border-radius: 999px;
       background: var(--panel-solid); border: 1px solid var(--rule);
     }
-    .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .topbar-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .status-chip {
       display: inline-flex; align-items: center; gap: 7px; padding: 5px 12px;
       border: 1px solid var(--rule); border-radius: 999px; background: var(--panel-solid);
@@ -412,7 +412,9 @@
 
     function fmtAgo(iso) {
       if (!iso) return "尚未同步";
-      const sec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+      const ts = Date.parse(iso);
+      if (!Number.isFinite(ts)) return "—";
+      const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
       if (sec < 60) return `${sec} 秒前`;
       if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前`;
       return `${Math.floor(sec / 3600)} 小时前`;
@@ -420,7 +422,9 @@
 
     function fmtReset(iso, usedPct) {
       if (!iso) return usedPct === 0 ? "未触发窗口" : "—";
-      const diff = Math.max(0, Math.floor((new Date(iso).getTime() - Date.now()) / 1000));
+      const ts = Date.parse(iso);
+      if (!Number.isFinite(ts)) return "—";
+      const diff = Math.max(0, Math.floor((ts - Date.now()) / 1000));
       if (diff === 0) return "即将重置";
       const d = Math.floor(diff / 86400);
       const h = Math.floor((diff % 86400) / 3600);
@@ -628,18 +632,27 @@
       }
     }
 
+    let initialStartedAt = null;
     async function poll(checkUpdate = false) {
+      if (isUpgrading) return;
       try {
         const res = await fetch(checkUpdate ? "/api/local-status?checkUpdate=1" : "/api/local-status", { cache: "no-store" });
         if (res.ok) {
           consecutivePollErrors = 0;
           localDisconnected = false;
-          snapshot = await res.json();
+          const next = await res.json();
+          if (initialStartedAt && next.startedAt && next.startedAt !== initialStartedAt) {
+            window.location.reload();
+            return;
+          }
+          if (!initialStartedAt && next.startedAt) initialStartedAt = next.startedAt;
+          snapshot = next;
           render();
           return;
         }
         throw new Error(`HTTP ${res.status}`);
       } catch {
+        if (isUpgrading) return;
         consecutivePollErrors += 1;
         if (consecutivePollErrors >= 2 && !localDisconnected) {
           localDisconnected = true;

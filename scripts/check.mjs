@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const root = resolve(import.meta.dirname, "..");
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 const jsFiles = [
   "probe.mjs",
@@ -47,8 +48,9 @@ for (const file of runtimeFiles) {
 // 4. Privacy, secret & strict external-domain allowlist scan across tracked source/doc files
 const forbiddenPatterns = [
   { name: "real consumer email", re: /[a-zA-Z0-9._%+-]+@(?:gmail|qq|163|126|icloud|outlook|hotmail|yahoo)\.com\b/i },
-  { name: "real device bearer token", re: /\bfqa_[a-f0-9]{32,}\b/i },
-  { name: "real group pairing key", re: /\bfamj_[a-f0-9]{32,}\b/i },
+  { name: "real device bearer token", re: /\bfqa_(?!test_|keep_)[a-zA-Z0-9_-]{32,}\b/ },
+  { name: "real group pairing key", re: /\bfamj_(?!1234|test_)[a-zA-Z0-9_-]{24,}\b/ },
+  { name: "real bundled pairing code", re: /\bagp_[a-zA-Z0-9_-]{32,}\b/ },
   { name: "private key block", re: /-----BEGIN [A-Z ]+PRIVATE KEY-----/ },
   { name: "personal macOS home path", re: /\/Users\/(?!alice\b|John\b)[a-zA-Z0-9._-]+\b/ },
 ];

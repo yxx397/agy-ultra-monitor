@@ -5,7 +5,6 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import { basename, join } from "node:path";
-import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -71,7 +70,7 @@ export function parseProcessLine(line) {
 export function parseListeningPorts(output) {
   const ports = new Set();
   for (const line of output.split(/\r?\n/)) {
-    const match = line.match(/(?:127\.0\.0\.1|\[::1\]|\*|localhost):(\d{2,5})\s*(?:\(LISTEN\)|$)/i)
+    const match = line.match(/(?:127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]|\*|localhost):(\d{2,5})\s*(?:\(LISTEN\)|$)/i)
       ?? line.match(/^\s*(\d{2,5})\s*$/);
     if (!match) continue;
     const port = Number(match[1]);
@@ -118,7 +117,10 @@ async function discoverWindowsProcesses() {
     "  Write-Output \"$($p.ProcessId)|$ports|$($p.CommandLine)\";",
     "}",
   ].join(" ");
-  const { stdout } = await execFileAsync("powershell", ["-NoProfile", "-Command", script], { timeout: 5000 });
+  const { stdout } = await execFileBounded("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], {
+    timeout: 5000,
+    windowsHide: true,
+  });
   const results = [];
   for (const line of stdout.split(/\r?\n/)) {
     const parts = line.trim().split("|");
@@ -153,10 +155,27 @@ export function extractAccountEmail(payload) {
   return typeof email === "string" && email.includes("@") ? email.trim().toLowerCase() : null;
 }
 
+function sanitizeContractText(raw, maxLen, fallback = "") {
+  const cleaned = String(raw ?? "")
+    .replace(/[\0\r\n]+/g, " ")
+    .trim()
+    .slice(0, maxLen)
+    .trim();
+  return cleaned || fallback;
+}
+
+function normalizeResetIso(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
 export function normalizeQuotaResponse(payload) {
   if (!payload || typeof payload !== "object") return [];
   const groupedBuckets = normalizeAgyUsagePayload(payload);
-  if (groupedBuckets.length > 0) return groupedBuckets;
+  if (groupedBuckets.length > 0) return groupedBuckets.slice(0, 16);
 
   const rawModels =
     payload.userStatus?.cascadeModelConfigData?.clientModelConfigs
@@ -171,14 +190,23 @@ export function normalizeQuotaResponse(payload) {
   for (const item of rawModels) {
     if (!item || typeof item !== "object") continue;
     const info = item.quotaInfo ?? item;
-    const rawFrac = info.remainingFraction ?? info.remaining_fraction ?? info.remainingPct;
-    if (typeof rawFrac !== "number" || !Number.isFinite(rawFrac)) continue;
-    const remainingPct = rawFrac > 1 ? Math.min(100, Math.max(0, rawFrac)) : Math.min(100, Math.max(0, rawFrac * 100));
+    let remainingPct;
+    const rawFraction = info.remainingFraction ?? info.remaining_fraction;
+    const rawPct = info.remainingPct;
+    if (typeof rawFraction === "number" && Number.isFinite(rawFraction)) {
+      remainingPct = rawFraction > 1 ? Math.min(100, Math.max(0, rawFraction)) : Math.min(100, Math.max(0, rawFraction * 100));
+    } else if (typeof rawPct === "number" && Number.isFinite(rawPct)) {
+      remainingPct = Math.min(100, Math.max(0, rawPct));
+    } else {
+      continue;
+    }
     const roundedRemaining = Number(remainingPct.toFixed(1));
     const usedPct = Number((100 - roundedRemaining).toFixed(1));
-    const label = String(item.label ?? item.displayName ?? item.modelOrAlias?.model ?? item.modelId ?? "Unknown").trim();
-    const modelId = String(item.modelOrAlias?.model ?? item.modelId ?? label).trim();
-    const resetAt = typeof info.resetTime === "string" ? info.resetTime : typeof info.resetAt === "string" ? info.resetAt : null;
+    const rawLabel = [item.label, item.displayName, item.modelOrAlias?.model, item.modelId].find((v) => typeof v === "string" && v.trim());
+    const label = sanitizeContractText(rawLabel, 80, "Unknown");
+    const rawModelId = [item.modelOrAlias?.model, item.modelId, label].find((v) => typeof v === "string" && v.trim());
+    const modelId = sanitizeContractText(rawModelId, 80, label);
+    const resetAt = normalizeResetIso(info.resetTime ?? info.resetAt);
 
     if (!seen.has(label)) {
       seen.set(label, {
@@ -188,12 +216,13 @@ export function normalizeQuotaResponse(payload) {
         usedPct,
         resetAt,
       });
+      if (seen.size >= 16) break;
     }
   }
   return [...seen.values()];
 }
 
-function loopbackPostJson(scheme, port, path, headers, bodyText, timeoutMs = 2500) {
+function loopbackPostJson(scheme, hostname, port, path, headers, bodyText, timeoutMs = 2500) {
   return new Promise((resolve) => {
     let settled = false;
     const done = (val) => {
@@ -204,7 +233,7 @@ function loopbackPostJson(scheme, port, path, headers, bodyText, timeoutMs = 250
     };
     const client = scheme === "https" ? https : http;
     const req = client.request({
-      hostname: "127.0.0.1",
+      hostname,
       port,
       path,
       method: "POST",
@@ -261,12 +290,14 @@ async function postConnectRpc(port, csrfToken, method) {
     "Connect-Protocol-Version": "1",
     "x-codeium-csrf-token": csrfToken,
   };
-  for (const scheme of ["https", "http"]) {
-    const json = await loopbackPostJson(scheme, port, path, headers, IDE_RPC_BODY);
-    if (!json) continue;
-    const models = normalizeQuotaResponse(json);
-    if (models.length > 0) {
-      return { ok: true, method, models, accountEmail: extractAccountEmail(json) };
+  for (const hostname of ["127.0.0.1", "::1"]) {
+    for (const scheme of ["https", "http"]) {
+      const json = await loopbackPostJson(scheme, hostname, port, path, headers, IDE_RPC_BODY, 1800);
+      if (!json) continue;
+      const models = normalizeQuotaResponse(json);
+      if (models.length > 0) {
+        return { ok: true, method, models, accountEmail: extractAccountEmail(json) };
+      }
     }
   }
   return null;
@@ -274,7 +305,9 @@ async function postConnectRpc(port, csrfToken, method) {
 
 export async function queryAntigravityQuota({ pid, csrfToken, ports }) {
   const methods = ["RetrieveUserQuotaSummary", "GetUserStatus"];
-  for (const port of ports) {
+  const targetPorts = (ports || []).slice(0, 6);
+  // Probe ports in parallel so multi-port language_server instances never blow the sample watchdog
+  const results = await Promise.all(targetPorts.map(async (port) => {
     for (const method of methods) {
       const result = await postConnectRpc(port, csrfToken, method);
       if (result) {
@@ -288,8 +321,11 @@ export async function queryAntigravityQuota({ pid, csrfToken, ports }) {
         };
       }
     }
-  }
-  return { status: "unreachable", pid, port: ports[0] ?? null, method: null, accountEmail: null, models: [] };
+    return null;
+  }));
+  const matched = results.find(Boolean);
+  if (matched) return matched;
+  return { status: "unreachable", pid, port: targetPorts[0] ?? null, method: null, accountEmail: null, models: [] };
 }
 
 export function computePoolDelta(previousModels, currentModels) {
@@ -468,20 +504,23 @@ async function expandOrcaSubdirs(orcaSessionRoots = [], leaf) {
   return dirs;
 }
 
-function formatLocalDateKey(date) {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
+function buildBeijingDateKeys(days, now = new Date()) {
+  const todayKey = formatBeijingDateKey(now);
+  const [y, m, d] = todayKey.split("-").map(Number);
+  const baseUtc = Date.UTC(y, m - 1, d);
+  const keys = [];
+  for (let i = days - 1; i >= 0; i -= 1) {
+    keys.push(new Date(baseUtc - i * 86_400_000).toISOString().slice(0, 10));
+  }
+  return { todayKey, keys };
 }
 
 // Metadata-only probe (stat size & mtimeMs); never reads conversation contents or credentials.
 export async function probeAgyCliActivity(paths = defaultAgyStatePaths(), prevSizes = new Map(), now = new Date()) {
-  const startOfDayMs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const { todayKey, keys } = buildBeijingDateKeys(30, now);
   const dailyMap = new Map();
-  for (let i = 29; i >= 0; i -= 1) {
-    const d = new Date(startOfDayMs - i * 86_400_000);
-    dailyMap.set(formatLocalDateKey(d), { date: formatLocalDateKey(d), sessions: 0, bytes: 0 });
+  for (const key of keys) {
+    dailyMap.set(key, { date: key, sessions: 0, bytes: 0 });
   }
 
   const nextSizes = new Map(prevSizes);
@@ -528,8 +567,8 @@ export async function probeAgyCliActivity(paths = defaultAgyStatePaths(), prevSi
 
   let activeSessionsToday = 0;
   for (const s of sessionsById.values()) {
-    if (s.mtimeMs >= startOfDayMs) activeSessionsToday += 1;
-    const dayKey = formatLocalDateKey(new Date(s.mtimeMs));
+    const dayKey = formatBeijingDateKey(new Date(s.mtimeMs));
+    if (dayKey === todayKey) activeSessionsToday += 1;
     const bucket = dailyMap.get(dayKey);
     if (bucket) {
       bucket.sessions += 1;
@@ -574,6 +613,7 @@ export async function probeAgyTranscriptTokens(
 ) {
   const orcaBrainDirs = await expandOrcaSubdirs(paths.orcaSessionRoots, "brain");
   const allBrainDirs = [...(paths.brainDirs || []), ...orcaBrainDirs];
+  const cutoffMs = now.getTime() - 35 * 86_400_000;
   const cutoffKey = formatBeijingDateKey(new Date(now.getTime() - 34 * 86_400_000));
 
   // Deduplicate by conversation directory ID in case mirrored dirs exist
@@ -586,7 +626,7 @@ export async function probeAgyTranscriptTokens(
         const transcriptPath = join(brainDir, entry.name, ".system_generated", "logs", "transcript.jsonl");
         try {
           const info = await stat(transcriptPath);
-          if (!info.isFile() || info.size === 0) continue;
+          if (!info.isFile() || info.size === 0 || info.mtimeMs < cutoffMs) continue;
           const prev = filesByConvId.get(entry.name);
           if (!prev || info.mtimeMs > prev.mtimeMs) {
             filesByConvId.set(entry.name, { path: transcriptPath, mtimeMs: info.mtimeMs, size: info.size });
@@ -600,54 +640,111 @@ export async function probeAgyTranscriptTokens(
     }
   }
 
+  const cloneDaily = (src) => {
+    const out = {};
+    for (const [k, v] of Object.entries(src || {})) {
+      out[k] = { totalTokens: v.totalTokens, freshTokens: v.freshTokens, cacheReadTokens: v.cacheReadTokens };
+    }
+    return out;
+  };
+
   const nextCache = new Map();
   const daily = {};
 
   for (const fileInfo of filesByConvId.values()) {
     const cached = cache instanceof Map ? cache.get(fileInfo.path) : null;
     let fileDaily = null;
+    let consumedOffset = 0;
+
     if (cached && cached.mtimeMs === fileInfo.mtimeMs && cached.size === fileInfo.size) {
       fileDaily = cached.daily;
+      consumedOffset = cached.offset ?? fileInfo.size;
     } else {
-      fileDaily = {};
+      const canReadIncremental = Boolean(cached && typeof cached.offset === "number" && cached.offset > 0 && fileInfo.size >= cached.offset);
+      const startOffset = canReadIncremental ? cached.offset : 0;
+      fileDaily = canReadIncremental ? cloneDaily(cached.daily) : {};
+      consumedOffset = startOffset;
+
       try {
-        const stream = createReadStream(fileInfo.path, { encoding: "utf8" });
-        const rl = createInterface({ input: stream, crlfDelay: Infinity });
+        const stream = createReadStream(fileInfo.path, { start: startOffset });
+        let carry = Buffer.alloc(0);
         try {
-          for await (const line of rl) {
-            if (!line.includes("\"output_tokens\"")) continue;
-            try {
-              const obj = JSON.parse(line);
-              const inp = Number(obj.input_tokens);
-              const out = Number(obj.output_tokens);
-              const cacheRead = Number(obj.cache_read_tokens);
-              const safeInp = Number.isFinite(inp) && inp > 0 ? Math.round(inp) : 0;
-              const safeOut = Number.isFinite(out) && out > 0 ? Math.round(out) : 0;
-              const safeCache = Number.isFinite(cacheRead) && cacheRead > 0 ? Math.round(cacheRead) : 0;
-              const total = safeInp + safeOut + safeCache;
-              if (total <= 0) continue;
-              const dt = typeof obj.created_at === "string" ? new Date(obj.created_at) : null;
-              if (!dt || Number.isNaN(dt.getTime())) continue;
-              const dayKey = formatBeijingDateKey(dt);
-              if (dayKey < cutoffKey) continue;
-              const bucket = fileDaily[dayKey] || { totalTokens: 0, freshTokens: 0, cacheReadTokens: 0 };
-              bucket.totalTokens += total;
-              bucket.freshTokens += safeInp + safeOut;
-              bucket.cacheReadTokens += safeCache;
-              fileDaily[dayKey] = bucket;
-            } catch {
-              // Ignore malformed/partial JSONL line
+          for await (const chunk of stream) {
+            const buf = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
+            let lineStart = 0;
+            while (lineStart < buf.length) {
+              const nlIdx = buf.indexOf(0x0a, lineStart);
+              if (nlIdx === -1) break;
+              const lineBuf = buf.subarray(lineStart, nlIdx);
+              consumedOffset += (nlIdx - lineStart) + 1;
+              lineStart = nlIdx + 1;
+              const line = lineBuf.toString("utf8");
+              if (!line.includes("\"output_tokens\"")) continue;
+              try {
+                const obj = JSON.parse(line);
+                const inp = Number(obj.input_tokens);
+                const out = Number(obj.output_tokens);
+                const cacheRead = Number(obj.cache_read_tokens);
+                const safeInp = Number.isFinite(inp) && inp > 0 ? Math.round(inp) : 0;
+                const safeOut = Number.isFinite(out) && out > 0 ? Math.round(out) : 0;
+                const safeCache = Number.isFinite(cacheRead) && cacheRead > 0 ? Math.round(cacheRead) : 0;
+                const total = safeInp + safeOut + safeCache;
+                if (total <= 0) continue;
+                const dt = typeof obj.created_at === "string" ? new Date(obj.created_at) : null;
+                if (!dt || Number.isNaN(dt.getTime())) continue;
+                const dayKey = formatBeijingDateKey(dt);
+                if (dayKey < cutoffKey) continue;
+                const bucket = fileDaily[dayKey] || { totalTokens: 0, freshTokens: 0, cacheReadTokens: 0 };
+                bucket.totalTokens += total;
+                bucket.freshTokens += safeInp + safeOut;
+                bucket.cacheReadTokens += safeCache;
+                fileDaily[dayKey] = bucket;
+              } catch {
+                // Ignore malformed JSONL line
+              }
+            }
+            carry = lineStart < buf.length ? Buffer.from(buf.subarray(lineStart)) : Buffer.alloc(0);
+          }
+          // Handle final line without trailing newline (leave offset before partial line unless valid JSON)
+          if (carry.length > 0) {
+            const tail = carry.toString("utf8");
+            if (tail.includes("\"output_tokens\"")) {
+              try {
+                const obj = JSON.parse(tail);
+                const inp = Number(obj.input_tokens);
+                const out = Number(obj.output_tokens);
+                const cacheRead = Number(obj.cache_read_tokens);
+                const safeInp = Number.isFinite(inp) && inp > 0 ? Math.round(inp) : 0;
+                const safeOut = Number.isFinite(out) && out > 0 ? Math.round(out) : 0;
+                const safeCache = Number.isFinite(cacheRead) && cacheRead > 0 ? Math.round(cacheRead) : 0;
+                const total = safeInp + safeOut + safeCache;
+                const dt = typeof obj.created_at === "string" ? new Date(obj.created_at) : null;
+                if (total > 0 && dt && !Number.isNaN(dt.getTime())) {
+                  const dayKey = formatBeijingDateKey(dt);
+                  if (dayKey >= cutoffKey) {
+                    const bucket = fileDaily[dayKey] || { totalTokens: 0, freshTokens: 0, cacheReadTokens: 0 };
+                    bucket.totalTokens += total;
+                    bucket.freshTokens += safeInp + safeOut;
+                    bucket.cacheReadTokens += safeCache;
+                    fileDaily[dayKey] = bucket;
+                  }
+                }
+                consumedOffset += carry.length;
+              } catch {
+                // Partial trailing write in progress; keep consumedOffset before it for next tick
+              }
+            } else {
+              consumedOffset += carry.length;
             }
           }
         } finally {
-          rl.close();
           stream.destroy();
         }
       } catch {
         // Ignore unreadable transient file
       }
     }
-    nextCache.set(fileInfo.path, { mtimeMs: fileInfo.mtimeMs, size: fileInfo.size, daily: fileDaily });
+    nextCache.set(fileInfo.path, { mtimeMs: fileInfo.mtimeMs, size: fileInfo.size, offset: consumedOffset, daily: fileDaily });
 
     for (const [dayKey, entry] of Object.entries(fileDaily)) {
       if (dayKey < cutoffKey) continue;
@@ -684,23 +781,30 @@ export function normalizeAgyUsagePayload(payload) {
 
   const buckets = [];
   for (const group of groups) {
-    const groupName = String(group?.name ?? "").trim();
-    const shortGroup = /claude|gpt/i.test(groupName) ? "Claude/GPT" : /gemini/i.test(groupName) ? "Gemini" : groupName;
+    const rawGroupName = sanitizeContractText(group?.name, 80, "");
+    const shortGroup = /claude|gpt/i.test(rawGroupName) ? "Claude/GPT" : /gemini/i.test(rawGroupName) ? "Gemini" : rawGroupName;
     for (const b of group?.buckets ?? []) {
       const frac = b?.remaining_fraction ?? b?.remainingFraction;
       if (typeof frac !== "number" || !Number.isFinite(frac)) continue;
       const clampedFrac = Math.min(1, Math.max(0, frac));
       const remainingPct = Number((clampedFrac * 100).toFixed(2));
       const usedPct = Number(((1 - clampedFrac) * 100).toFixed(2));
-      const windowTag = b.window === "5h" ? "5h" : b.window === "weekly" ? "每周" : String(b.window || "");
+      const cleanWindow = sanitizeContractText(b.window, 24, "") || null;
+      const windowTag = cleanWindow === "5h" ? "5h" : cleanWindow === "weekly" ? "每周" : (cleanWindow || "");
+      const modelId = sanitizeContractText(b.id || `${shortGroup || "quota"}-${cleanWindow || "quota"}`, 80, "quota");
+      const label = sanitizeContractText(
+        shortGroup && windowTag ? `${shortGroup} · ${windowTag}` : (b.name || b.id || "Quota"),
+        80,
+        "Quota",
+      );
       buckets.push({
-        modelId: String(b.id || `${shortGroup}-${b.window || "quota"}`),
-        label: shortGroup && windowTag ? `${shortGroup} · ${windowTag}` : String(b.name || b.id || "Quota"),
-        groupName,
-        window: b.window || null,
+        modelId,
+        label,
+        groupName: rawGroupName || null,
+        window: cleanWindow,
         remainingPct,
         usedPct,
-        resetAt: typeof b.reset_time === "string" && b.reset_time ? b.reset_time : null,
+        resetAt: normalizeResetIso(b.reset_time ?? b.resetAt),
         description: typeof b.description === "string" ? b.description : null,
       });
     }
@@ -708,7 +812,7 @@ export function normalizeAgyUsagePayload(payload) {
   // Order: Gemini 5h, Gemini 每周, Claude/GPT 5h, Claude/GPT 每周
   const order = { "gemini-5h": 0, "gemini-weekly": 1, "3p-5h": 2, "3p-weekly": 3 };
   buckets.sort((a, b) => (order[a.modelId] ?? 99) - (order[b.modelId] ?? 99));
-  return buckets;
+  return buckets.slice(0, 16);
 }
 
 export function parseMacSystemProxy(scutilOutput) {
@@ -723,22 +827,23 @@ export function parseMacSystemProxy(scutilOutput) {
     return Number.isInteger(v) && v > 0 && v <= 65535 ? v : 0;
   };
   const isSafeHost = (h) => Boolean(h) && /^[a-zA-Z0-9._:-]+$/.test(h) && !h.includes("@");
+  const formatHost = (h) => (h.includes(":") && !h.startsWith("[") ? `[${h}]` : h);
 
   const env = {};
   if (readInt("HTTPSEnable") === 1) {
     const host = readStr("HTTPSProxy");
     const port = readInt("HTTPSPort");
-    if (isSafeHost(host) && port) env.HTTPS_PROXY = `http://${host}:${port}`;
+    if (isSafeHost(host) && port) env.HTTPS_PROXY = `http://${formatHost(host)}:${port}`;
   }
   if (readInt("HTTPEnable") === 1) {
     const host = readStr("HTTPProxy");
     const port = readInt("HTTPPort");
-    if (isSafeHost(host) && port) env.HTTP_PROXY = `http://${host}:${port}`;
+    if (isSafeHost(host) && port) env.HTTP_PROXY = `http://${formatHost(host)}:${port}`;
   }
   if (readInt("SOCKSEnable") === 1) {
     const host = readStr("SOCKSProxy");
     const port = readInt("SOCKSPort");
-    if (isSafeHost(host) && port) env.ALL_PROXY = `socks5://${host}:${port}`;
+    if (isSafeHost(host) && port) env.ALL_PROXY = `socks5://${formatHost(host)}:${port}`;
   }
   if (!env.HTTPS_PROXY && env.HTTP_PROXY) env.HTTPS_PROXY = env.HTTP_PROXY;
   if (!env.HTTPS_PROXY && env.ALL_PROXY) env.HTTPS_PROXY = env.ALL_PROXY;
@@ -826,9 +931,14 @@ export function parseAgyUsageStdout(stdout) {
 export function buildAgyUsageExecSpec(bin, platform = process.platform) {
   // On Windows Node >=20.12, invoking .cmd/.bat directly with execFile throws EINVAL unless routed through cmd.exe.
   if (platform === "win32" && (/\.(?:cmd|bat)$/i.test(bin) || bin === "agy")) {
-    return { command: "cmd.exe", args: ["/d", "/s", "/c", bin, "usage", "--json"] };
+    const quotedBin = /\s/.test(bin) ? `"${bin.replaceAll('"', "")}"` : bin;
+    return {
+      command: "cmd.exe",
+      args: ["/d", "/s", "/c", `${quotedBin} usage --json`],
+      windowsVerbatimArguments: /\s/.test(bin),
+    };
   }
-  return { command: bin, args: ["usage", "--json"] };
+  return { command: bin, args: ["usage", "--json"], windowsVerbatimArguments: false };
 }
 
 export async function queryAgyCliUsage(
@@ -850,6 +960,7 @@ export async function queryAgyCliUsage(
           timeout: 12_000,
           maxBuffer: 1024 * 1024,
           windowsHide: true,
+          ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
           ...(extraEnv ? { env: { ...baseEnv, ...extraEnv } } : {}),
         });
         const json = parseAgyUsageStdout(stdout);

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
-import { access, readFile } from "node:fs/promises";
+import { readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { access, mkdir, readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -21,6 +21,7 @@ import { runSelfUpgrade, runUninstaller, scheduleAgentRestart } from "./install.
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const GITHUB_VERSION_URL = "https://raw.githubusercontent.com/yxx397/agy-ultra-monitor/main/version.json";
 const VERSION_CACHE_TTL_MS = 10 * 60_000;
+const VERSION_FAIL_RETRY_MS = 30_000;
 const VERSION_FORCE_MIN_INTERVAL_MS = 3_000;
 const AUTO_UPDATE_INITIAL_DELAY_MS = 60_000;
 const AUTO_UPDATE_INTERVAL_MS = 5 * 60_000;
@@ -197,7 +198,11 @@ export function overlayLiveHookTelemetry(snapshot, telemetryPath, expectedAccoun
   if (!snapshot || !telemetryPath) return snapshot;
   const hook = loadHookTelemetry(telemetryPath);
   const hookDaily = hook.daily && typeof hook.daily === "object" ? hook.daily : {};
-  const hookEmail = typeof hook.lastEmail === "string" && hook.lastEmail.includes("@") ? hook.lastEmail : null;
+  const hookEmail = typeof hook.lastEmail === "string" && hook.lastEmail.includes("@") ? hook.lastEmail.trim().toLowerCase() : null;
+  const normalizedExpected = typeof expectedAccount === "string" ? expectedAccount.trim().toLowerCase() : "";
+  if (normalizedExpected && hookEmail && hookEmail !== normalizedExpected) {
+    return snapshot;
+  }
   const baseDaily = Array.isArray(snapshot.agyCli?.dailyActivity30) ? snapshot.agyCli.dailyActivity30 : [];
   if (baseDaily.length === 0 && Object.keys(hookDaily).length === 0 && !hookEmail) return snapshot;
 
@@ -213,11 +218,11 @@ export function overlayLiveHookTelemetry(snapshot, telemetryPath, expectedAccoun
   }
   const mergedDaily = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(-30);
   const totalHookTokens = mergedDaily.reduce((sum, d) => sum + Number(d.tokens ?? 0), 0);
-  const resolvedAccountEmail = hookEmail || snapshot.agyCli?.accountEmail || null;
+  const resolvedAccountEmail = snapshot.agyCli?.accountEmail || hookEmail || null;
 
   return {
     ...snapshot,
-    familyAccount: expectedAccount || snapshot.antigravity?.accountEmail || resolvedAccountEmail || snapshot.familyAccount || null,
+    familyAccount: normalizedExpected || snapshot.antigravity?.accountEmail || resolvedAccountEmail || snapshot.familyAccount || null,
     agyCli: snapshot.agyCli
       ? {
           ...snapshot.agyCli,
@@ -307,8 +312,14 @@ export function getCalibratedNowIso(clockOffsetMs = 0, nowMs = Date.now()) {
   return new Date(nowMs + safeOffset).toISOString();
 }
 
+function sanitizeSafeText(raw, maxLen, fallback = "device") {
+  const cleaned = String(raw ?? "").replace(/[\0\r\n]+/g, " ").trim().slice(0, maxLen).trim();
+  return cleaned || fallback;
+}
+
 export async function collectSample(state, opts) {
-  const nowIso = getCalibratedNowIso(state.serverClockOffsetMs || 0);
+  const calibratedNow = new Date(Date.now() + (Number.isFinite(state.serverClockOffsetMs) ? state.serverClockOffsetMs : 0));
+  const nowIso = calibratedNow.toISOString();
   let antigravity = { status: "not_running", pid: null, port: null, method: null, accountEmail: null, models: [] };
 
   if (opts.demo) {
@@ -362,11 +373,11 @@ export async function collectSample(state, opts) {
   const agyPaths = opts.agyPaths || defaultAgyStatePaths();
   const [agyProcs, agyActivity, agyQuotaResult, transcriptTokens] = await Promise.all([
     opts.demo ? Promise.resolve([{ pid: 17427, command: "agy" }]) : discoverAgyCliProcesses(),
-    probeAgyCliActivity(agyPaths, state.agyFileSizes),
+    probeAgyCliActivity(agyPaths, state.agyFileSizes, calibratedNow),
     shouldRefreshAgyQuota ? queryAgyCliUsage(opts.agyBinaries) : Promise.resolve(state.agyQuota),
     opts.demo
       ? Promise.resolve({ daily: {}, totalTokens: 0, freshTokens: 0, cacheReadTokens: 0, fileCount: 0, nextCache: state.transcriptCache || new Map() })
-      : probeAgyTranscriptTokens(agyPaths, state.transcriptCache),
+      : probeAgyTranscriptTokens(agyPaths, state.transcriptCache, calibratedNow),
   ]);
   if (shouldRefreshAgyQuota) {
     state.lastAgyQuotaMono = performance.now();
@@ -379,7 +390,6 @@ export async function collectSample(state, opts) {
   state.stats.agyBytes += agyActivity.bytesDelta;
 
   const agyQuota = state.agyQuota || { status: "unavailable", binary: null, buckets: [] };
-  const effectiveModels = antigravity.models.length > 0 ? antigravity.models : agyQuota.buckets;
   const effectiveDelta = antigravity.models.length > 0 ? delta : computePoolDelta(state.prevAgyModels, agyQuota.buckets);
   if (agyQuota.buckets.length > 0) {
     state.prevAgyModels = agyQuota.buckets;
@@ -390,14 +400,28 @@ export async function collectSample(state, opts) {
 
   const telemetryPath = join(dirname(opts.configPath || defaultAgentConfigPath()), "agy-telemetry.json");
   const hookState = opts.demo ? { daily: {}, lastEmail: null } : loadHookTelemetry(telemetryPath);
-  const hookDaily = hookState.daily && typeof hookState.daily === "object" ? hookState.daily : {};
-  const hookEmail = typeof hookState.lastEmail === "string" && hookState.lastEmail.includes("@") ? hookState.lastEmail : null;
-  const detectedActiveEmail = antigravity.accountEmail || hookEmail || agyQuota.accountEmail || null;
+  const hookDailyRaw = hookState.daily && typeof hookState.daily === "object" ? hookState.daily : {};
+  const hookEmail = typeof hookState.lastEmail === "string" && hookState.lastEmail.includes("@") ? hookState.lastEmail.trim().toLowerCase() : null;
+  const cliActiveEmail = agyQuota.accountEmail || hookEmail || null;
+  const detectedActiveEmail = antigravity.accountEmail || cliActiveEmail || null;
+  const skipCliForForeignAccount = Boolean(opts.account && cliActiveEmail && cliActiveEmail !== opts.account);
   const skipTranscriptForForeignAccount = Boolean(opts.account && detectedActiveEmail && detectedActiveEmail !== opts.account);
   const transcriptDaily = skipTranscriptForForeignAccount ? {} : (transcriptTokens.daily || {});
+  const hookDaily = skipCliForForeignAccount ? {} : hookDailyRaw;
+  const filteredAgyQuotas = skipCliForForeignAccount ? [] : agyQuota.buckets;
 
   const demoTokenSeries = [42_000_000, 118_500_000, 64_200_000, 95_800_000, 38_400_000, 146_000_000, 182_300_000];
-  const dailyWithTokens = agyActivity.dailyActivity30.map((d, idx, arr) => {
+  const byDate = new Map(agyActivity.dailyActivity30.map((d) => [d.date, { ...d, tokens: 0 }]));
+  if (!opts.demo) {
+    for (const key of new Set([...Object.keys(transcriptDaily), ...Object.keys(hookDaily)])) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) continue;
+      if (!byDate.has(key)) {
+        byDate.set(key, { date: key, sessions: 0, bytes: 0, tokens: 0 });
+      }
+    }
+  }
+  const orderedDaily = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(-30);
+  const dailyWithTokens = orderedDaily.map((d, idx, arr) => {
     if (opts.demo) {
       const fromEnd = arr.length - 1 - idx;
       const demoIdx = demoTokenSeries.length - 1 - fromEnd;
@@ -407,10 +431,13 @@ export async function collectSample(state, opts) {
     }
     return {
       ...d,
-      tokens: Math.max(
-        Number(transcriptDaily[d.date]?.totalTokens ?? 0),
-        Number(hookDaily[d.date]?.totalTokens ?? 0),
-      ),
+      sessions: Math.min(10_000, Math.max(0, Math.round(Number(d.sessions ?? 0)))),
+      bytes: Math.min(10_000_000_000, Math.max(0, Math.round(Number(d.bytes ?? 0)))),
+      tokens: Math.min(100_000_000_000, Math.max(
+        0,
+        Math.round(Number(transcriptDaily[d.date]?.totalTokens ?? 0)),
+        Math.round(Number(hookDaily[d.date]?.totalTokens ?? 0)),
+      )),
     };
   });
   const totalHookTokens = dailyWithTokens.reduce((sum, d) => sum + d.tokens, 0);
@@ -421,18 +448,18 @@ export async function collectSample(state, opts) {
     quotaStatus: agyQuota.status,
     quotaError: agyQuota.error ?? null,
     quotaSource: agyQuota.binary ? "agy usage --json" : null,
-    accountEmail: hookEmail || agyQuota.accountEmail || null,
-    quotas: agyQuota.buckets,
-    totalSessions: agyActivity.totalSessions,
-    activeSessionsToday: agyActivity.activeSessionsToday,
+    accountEmail: cliActiveEmail,
+    quotas: filteredAgyQuotas,
+    totalSessions: Math.min(100_000, Math.max(0, agyActivity.totalSessions)),
+    activeSessionsToday: Math.min(10_000, Math.max(0, agyActivity.activeSessionsToday)),
     lastActivityAt: agyActivity.lastActivityAt,
     dailyActivity30: dailyWithTokens,
   };
 
   const snapshot = {
-    memberName: opts.member,
+    memberName: sanitizeSafeText(opts.member, 80, "device"),
     familyAccount: opts.account || antigravity.accountEmail || agyCli.accountEmail || null,
-    platform: `${process.platform}/${process.arch}`,
+    platform: sanitizeSafeText(`${process.platform}/${process.arch}`, 40, "unknown"),
     updatedAt: nowIso,
     endpoint: opts.endpoint || null,
     geminiTelemetryPath: opts.otelFile || null,
@@ -451,20 +478,20 @@ export async function collectSample(state, opts) {
 
   if (!opts.demo && opts.endpoint && opts.token) {
     const syncResult = await pushRemoteSnapshot(opts.endpoint, opts.token, snapshot, {
-      agyTurnsDelta: agyActivity.turnsDelta,
-      agyBytesDelta: agyActivity.bytesDelta,
-      geminiRequestsDelta: otel.requestCount,
-      geminiTokensDelta: otel.totalTokens,
+      agyTurnsDelta: Math.min(10_000, Math.max(0, agyActivity.turnsDelta)),
+      agyBytesDelta: Math.min(1_000_000_000, Math.max(0, agyActivity.bytesDelta)),
+      geminiRequestsDelta: Math.min(10_000, Math.max(0, otel.requestCount)),
+      geminiTokensDelta: Math.min(100_000_000, Math.max(0, otel.totalTokens)),
       hookTokensTotal: totalHookTokens,
-      effectiveModels,
+      effectiveModels: antigravity.models.length > 0 ? antigravity.models : filteredAgyQuotas,
       fetchImpl: opts.fetchImpl,
     });
-    if (typeof syncResult.clockOffsetMs === "number" && Number.isFinite(syncResult.clockOffsetMs)) {
-      state.serverClockOffsetMs = Math.abs(syncResult.clockOffsetMs) >= 5_000 ? syncResult.clockOffsetMs : 0;
+    if (syncResult.status === "ok" && typeof syncResult.clockOffsetMs === "number" && Number.isFinite(syncResult.clockOffsetMs)) {
+      state.serverClockOffsetMs = Math.abs(syncResult.clockOffsetMs) >= 15_000 ? syncResult.clockOffsetMs : 0;
     }
     const publicSync = {
       status: syncResult.status,
-      lastSuccessAt: syncResult.lastSuccessAt,
+      lastSuccessAt: syncResult.status === "ok" ? syncResult.lastSuccessAt : (state.sync?.lastSuccessAt ?? null),
       lastError: syncResult.lastError,
     };
     state.sync = publicSync;
@@ -474,6 +501,7 @@ export async function collectSample(state, opts) {
     }
   }
 
+  state.lastSampleMono = performance.now();
   state.latest = snapshot;
   return snapshot;
 }
@@ -515,6 +543,7 @@ async function pushRemoteSnapshot(endpoint, token, snapshot, intervalDelta) {
 
   try {
     const fetchFn = intervalDelta.fetchImpl || fetch;
+    const localBeforeMs = Date.now();
     const res = await fetchFn(endpoint, {
       method: "POST",
       headers: {
@@ -525,14 +554,16 @@ async function pushRemoteSnapshot(endpoint, token, snapshot, intervalDelta) {
       signal: AbortSignal.timeout(5000),
     });
     const localAfterMs = Date.now();
+    const rttMs = Math.max(0, localAfterMs - localBeforeMs);
+    const localMidMs = Math.round((localBeforeMs + localAfterMs) / 2);
     const bodyData = await res.json().catch(() => null);
     const serverMs = parseServerTimeMs(bodyData, res.headers?.get?.("date"));
-    const clockOffsetMs = serverMs !== null ? serverMs - localAfterMs : null;
+    const clockOffsetMs = res.ok && serverMs !== null && rttMs < 3000 ? serverMs - localMidMs : null;
     const latestAgentVersion = parseSemverTag(bodyData?.latestAgentVersion);
     if (!res.ok) {
       const msg = `HTTP ${res.status}`;
       console.warn(`[agy-monitor] Remote ingest returned ${msg}`);
-      return { status: "error", lastSuccessAt: null, lastError: msg, clockOffsetMs, latestAgentVersion };
+      return { status: "error", lastSuccessAt: null, lastError: msg, clockOffsetMs: null, latestAgentVersion };
     }
     const successIso = serverMs !== null ? new Date(serverMs).toISOString() : new Date(localAfterMs).toISOString();
     return { status: "ok", lastSuccessAt: successIso, lastError: null, clockOffsetMs, latestAgentVersion };
@@ -578,21 +609,35 @@ export async function startUiServer(state, port, allowEphemeralFallback = false,
     || (() => checkRemoteVersion({ currentVersion, serverOrigin: state.serverOrigin || "" }));
   let versionInfo = { current: currentVersion, latest: null, updateAvailable: false, source: null, checkedAt: null };
   let lastVersionCheckMs = 0;
+  let lastVersionCheckSucceeded = false;
   let versionCheckInflight = null;
   const refreshVersion = (force = false) => {
     const now = Date.now();
-    const minInterval = force ? VERSION_FORCE_MIN_INTERVAL_MS : VERSION_CACHE_TTL_MS;
+    const minInterval = force
+      ? VERSION_FORCE_MIN_INTERVAL_MS
+      : lastVersionCheckSucceeded
+        ? VERSION_CACHE_TTL_MS
+        : VERSION_FAIL_RETRY_MS;
     if (lastVersionCheckMs > 0 && now - lastVersionCheckMs < minInterval) {
       return Promise.resolve(versionInfo);
     }
     if (!versionCheckInflight) {
       versionCheckInflight = Promise.resolve(checkVersionFn())
         .then((res) => {
-          if (res && typeof res === "object") versionInfo = { ...versionInfo, ...res, current: currentVersion };
+          if (res && typeof res === "object") {
+            versionInfo = { ...versionInfo, ...res, current: currentVersion };
+            lastVersionCheckSucceeded = Boolean(res.latest);
+          } else {
+            lastVersionCheckSucceeded = false;
+          }
           lastVersionCheckMs = Date.now();
           return versionInfo;
         })
-        .catch(() => versionInfo)
+        .catch(() => {
+          lastVersionCheckSucceeded = false;
+          lastVersionCheckMs = Date.now();
+          return versionInfo;
+        })
         .finally(() => {
           versionCheckInflight = null;
         });
@@ -619,9 +664,15 @@ export async function startUiServer(state, port, allowEphemeralFallback = false,
     const url = new URL(req.url || "/", "http://127.0.0.1");
     if (req.method === "GET" && url.pathname === "/api/local-status") {
       if (typeof versionOpts.onStaleRequest === "function") {
-        const lastUpdatedMs = Date.parse(state.latest?.updatedAt || "");
         const staleThresholdMs = Number(versionOpts.staleThresholdMs) > 0 ? Number(versionOpts.staleThresholdMs) : 45_000;
-        if (!Number.isFinite(lastUpdatedMs) || Date.now() - lastUpdatedMs >= staleThresholdMs) {
+        const lastMono = typeof state.lastSampleMono === "number" ? state.lastSampleMono : null;
+        const isStaleByMono = lastMono !== null
+          ? (performance.now() < lastMono || performance.now() - lastMono >= staleThresholdMs)
+          : (() => {
+              const lastUpdatedMs = Date.parse(state.latest?.updatedAt || "");
+              return !Number.isFinite(lastUpdatedMs) || Date.now() - lastUpdatedMs >= staleThresholdMs;
+            })();
+        if (isStaleByMono) {
           void Promise.resolve(versionOpts.onStaleRequest()).catch(() => {});
         }
       }
@@ -683,7 +734,10 @@ export async function startUiServer(state, port, allowEphemeralFallback = false,
             res.end(JSON.stringify({ ok: true, ...publicResult }));
             if (typeof afterResponse === "function") {
               setTimeout(() => {
-                void afterResponse();
+                Promise.resolve(afterResponse()).catch((err) => {
+                  setUpgrading(false);
+                  console.warn(`[agy-monitor] Restart after upgrade failed: ${err?.message || err}`);
+                });
               }, 150);
             } else {
               setUpgrading(false);
@@ -739,14 +793,20 @@ export async function startUiServer(state, port, allowEphemeralFallback = false,
     });
   });
 
-  try {
-    return await listenOnPort(port);
-  } catch (err) {
-    if (allowEphemeralFallback && err?.code === "EADDRINUSE" && port !== 0) {
-      console.warn(`[agy-monitor] 端口 ${port} 已被占用，自动切换至空闲端口继续运行`);
-      return await listenOnPort(0);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      return await listenOnPort(port);
+    } catch (err) {
+      if (err?.code === "EADDRINUSE" && port !== 0 && attempt < 3 && allowEphemeralFallback) {
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
+      }
+      if (allowEphemeralFallback && err?.code === "EADDRINUSE" && port !== 0) {
+        console.warn(`[agy-monitor] 端口 ${port} 已被占用，自动切换至空闲端口继续运行`);
+        return await listenOnPort(0);
+      }
+      throw err;
     }
-    throw err;
   }
 }
 
@@ -803,11 +863,13 @@ async function main() {
     return;
   }
 
+  const runningVersion = readLocalVersion();
   const state = {
     prevModels: [],
     prevAgyModels: [],
     agyQuota: null,
     lastAgyQuotaMono: 0,
+    lastSampleMono: 0,
     serverClockOffsetMs: 0,
     otelOffset: 0,
     agyFileSizes: new Map(),
@@ -824,9 +886,8 @@ async function main() {
     account: opts.account || "",
   };
 
-  await collectSample(state, opts);
-
   if (opts.once) {
+    await runWithWatchdog(() => collectSample(state, opts), SAMPLE_WATCHDOG_MS);
     console.log(JSON.stringify(state.latest, null, 2));
     return;
   }
@@ -836,34 +897,64 @@ async function main() {
   let autoUpdateTimer = null;
   let stopped = false;
   let sampleInFlight = false;
-  let lastSampleStartMs = 0;
+  let lastSampleStartMono = 0;
   const installDir = dirname(opts.configPath);
+  const pidPath = join(installDir, "agent.pid");
+
+  const cleanupPidFile = () => {
+    try {
+      const existing = readFileSync(pidPath, "utf8").trim();
+      if (existing === String(process.pid)) rmSync(pidPath, { force: true });
+    } catch {
+      // Ignore missing pid file
+    }
+  };
+  if (!opts.demo) {
+    await mkdir(installDir, { recursive: true, mode: 0o700 }).catch(() => {});
+    try { writeFileSync(pidPath, `${process.pid}\n`, { encoding: "utf8", mode: 0o600 }); } catch { /* ignore */ }
+  }
+
+  const closeUiServer = () => new Promise((resolveClose) => {
+    if (!server) {
+      resolveClose();
+      return;
+    }
+    const srv = server;
+    server = null;
+    srv.close(() => resolveClose());
+    srv.closeAllConnections?.();
+    setTimeout(resolveClose, 500).unref();
+  });
+
   const shutdown = () => {
     stopped = true;
     if (timer) clearTimeout(timer);
     if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
-    if (server) server.close(() => process.exit(0));
-    else process.exit(0);
+    cleanupPidFile();
+    void closeUiServer().finally(() => process.exit(0));
+  };
+
+  const performRestart = async (dir) => {
+    stopped = true;
+    if (timer) clearTimeout(timer);
+    if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
+    cleanupPidFile();
+    await closeUiServer();
+    await scheduleAgentRestart(dir);
   };
 
   const triggerAutoUpdate = (hintedLatestVersion = null) => {
     if (stopped || opts.demo) return Promise.resolve();
-    const currentVersion = readLocalVersion();
-    if (hintedLatestVersion && compareSemver(hintedLatestVersion, currentVersion) <= 0) {
+    if (hintedLatestVersion && compareSemver(hintedLatestVersion, runningVersion) <= 0) {
       return Promise.resolve();
     }
     return runAutoUpdateCheck({
-      currentVersion,
+      currentVersion: runningVersion,
       serverOrigin: state.serverOrigin || "",
       installDir,
       hintedLatestVersion,
       state,
-      restartFn: async (dir) => {
-        stopped = true;
-        if (timer) clearTimeout(timer);
-        if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
-        await scheduleAgentRestart(dir);
-      },
+      restartFn: performRestart,
     }).catch((err) => {
       console.warn(`[agy-monitor] Auto-update check error: ${err?.message || err}`);
     });
@@ -875,9 +966,10 @@ async function main() {
 
   const runBoundedSample = async () => {
     if (stopped) return;
-    if (sampleInFlight && Date.now() - lastSampleStartMs < SAMPLE_WATCHDOG_MS + 5_000) return;
+    const monoNow = performance.now();
+    if (sampleInFlight && monoNow >= lastSampleStartMono && monoNow - lastSampleStartMono < SAMPLE_WATCHDOG_MS + 5_000) return;
     sampleInFlight = true;
-    lastSampleStartMs = Date.now();
+    lastSampleStartMono = monoNow;
     try {
       await runWithWatchdog(() => collectSample(state, opts), SAMPLE_WATCHDOG_MS);
     } catch (err) {
@@ -902,15 +994,11 @@ async function main() {
           source: res.source,
           updatedCommits: res.updatedCommits,
           restarting: true,
-          afterResponse: async () => {
-            stopped = true;
-            if (timer) clearTimeout(timer);
-            if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
-            await scheduleAgentRestart(installDir);
-          },
+          afterResponse: () => performRestart(installDir),
         };
       },
       {
+        currentVersion: runningVersion,
         staleThresholdMs: Math.max(45_000, opts.intervalSec * 1500),
         onStaleRequest: runBoundedSample,
       },
@@ -924,6 +1012,9 @@ async function main() {
     + (opts.endpoint ? ` · 上报至 ${opts.endpoint}` : " · 仅本机模式")
     + (!opts.demo ? " · 已启用后台自动更新" : ""),
   );
+
+  // Run initial sample after UI server and onRemoteVersion hook are ready, bounded by watchdog
+  await runBoundedSample();
 
   // Single-flight recursive timer with watchdog prevents sleep/wake or hung sockets from ever stalling sync
   const scheduleNextSample = () => {
