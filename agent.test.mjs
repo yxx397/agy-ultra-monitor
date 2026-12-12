@@ -779,6 +779,19 @@ test("compareSemver, readLocalVersion, and checkRemoteVersion detect outdated ag
   assert.equal(fallbackRes.source, "server");
   assert.equal(fallbackRes.latest, "1.0.5");
   assert.equal(fallbackRes.updateAvailable, true);
+
+  // Stale GitHub CDN cache must not hide a newer version published on the server mirror
+  const highestRes = await checkRemoteVersion({
+    currentVersion: "1.2.1",
+    serverOrigin: "https://dashboard.example.com",
+    fetchImpl: async (url) => ({
+      ok: true,
+      json: async () => ({ version: String(url).includes("raw.githubusercontent.com") ? "1.2.1" : "1.2.3" }),
+    }),
+  });
+  assert.equal(highestRes.source, "server");
+  assert.equal(highestRes.latest, "1.2.3");
+  assert.equal(highestRes.updateAvailable, true);
 });
 
 test("security hardening enforces HTTPS-only remotes, DNS rebinding protection, local-only mode, and file permissions", async () => {

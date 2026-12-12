@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.3] - 2026-12-13
+
+### Fixed
+- **并发比对全源取最高版本**：`checkRemoteVersion` 改为并发查询 GitHub 与服务端镜像并取最高语义版本，彻底消除 `raw.githubusercontent.com` Fastly CDN 5 分钟旧缓存导致手动「检查更新」误报“已是最新”的问题。
+
 ## [1.2.2] - 2026-12-13
 
 ### Added

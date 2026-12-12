@@ -58,26 +58,38 @@ export async function checkRemoteVersion({
     sources.push({ url: `${serverOrigin.replace(/\/+$/, "")}/family-agent/version.json`, source: "server" });
   }
   const ts = Date.now();
-  for (const item of sources) {
+  const results = await Promise.all(sources.map(async (item) => {
     try {
       const res = await fetchImpl(`${item.url}?t=${ts}`, {
         cache: "no-store",
         signal: AbortSignal.timeout(4000),
       });
-      if (!res.ok) continue;
+      if (!res.ok) return null;
       const data = await res.json();
       const latest = typeof data?.version === "string" ? data.version.trim().replace(/^v/i, "") : "";
-      if (!/^\d+\.\d+\.\d+/.test(latest)) continue;
-      return {
-        current: currentVersion,
-        latest,
-        updateAvailable: compareSemver(latest, currentVersion) > 0,
-        source: item.source,
-        checkedAt: new Date().toISOString(),
-      };
+      if (!/^\d+\.\d+\.\d+/.test(latest)) return null;
+      return { latest, source: item.source };
     } catch {
-      // Try next source
+      return null;
     }
+  }));
+
+  // Pick the highest semver across all responding sources so stale CDN caches never hide a newer release
+  let best = null;
+  for (const r of results) {
+    if (!r) continue;
+    if (!best || compareSemver(r.latest, best.latest) > 0) {
+      best = r;
+    }
+  }
+  if (best) {
+    return {
+      current: currentVersion,
+      latest: best.latest,
+      updateAvailable: compareSemver(best.latest, currentVersion) > 0,
+      source: best.source,
+      checkedAt: new Date().toISOString(),
+    };
   }
   return {
     current: currentVersion,
