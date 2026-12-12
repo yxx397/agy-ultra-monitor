@@ -17,7 +17,7 @@ import {
   probeAgyTranscriptTokens,
   readGeminiTelemetryDelta,
 } from "./probe.mjs";
-import { buildIdempotencyKey, checkRemoteVersion, collectSample, compareSemver, isAllowedLoopbackHost, overlayLiveHookTelemetry, parseArgs, readLocalVersion, resolveIngestEndpoint, startUiServer } from "./agent.mjs";
+import { buildIdempotencyKey, checkRemoteVersion, collectSample, compareSemver, getCalibratedNowIso, isAllowedLoopbackHost, overlayLiveHookTelemetry, parseArgs, parseServerTimeMs, readLocalVersion, resolveIngestEndpoint, startUiServer } from "./agent.mjs";
 import { assertSafeInstallDir, buildLaunchdPlist, buildWindowsVbs, configureAgyStatuslineHook, decodePairingCode, encodePairingCode, isValidPairingCodeFormat, normalizePairingCode, resolveServerOrigin, restoreAgyStatuslineHook, runInstaller, runSelfUpgrade, syncRepoBeforeInstall } from "./install.mjs";
 import { isSafeUpstreamFile, recordStatuslinePayload } from "./statusline-hook.mjs";
 
@@ -853,4 +853,58 @@ test("security hardening enforces HTTPS-only remotes, DNS rebinding protection, 
   } finally {
     await rm(localDir, { recursive: true, force: true });
   }
+});
+
+test("serverTime calibration corrects slow-clock WSL2 drift on sync and subsequent samples", async () => {
+  const futureServerIso = new Date(Date.now() + 44 * 60_000).toISOString();
+  assert.equal(parseServerTimeMs({ serverTime: futureServerIso }, null), Date.parse(futureServerIso));
+  assert.equal(parseServerTimeMs(null, "Sat, 12 Dec 2026 09:00:00 GMT"), Date.parse("2026-12-12T09:00:00.000Z"));
+  assert.equal(parseServerTimeMs(null, "invalid"), null);
+
+  const calibrated = getCalibratedNowIso(44 * 60_000, Date.parse("2026-12-12T08:16:00.000Z"));
+  assert.equal(calibrated, "2026-12-12T09:00:00.000Z");
+
+  const reportedPayloads = [];
+  const state = {
+    prevModels: [],
+    prevAgyModels: [],
+    agyQuota: { status: "unavailable", binary: null, buckets: [] },
+    lastAgyQuotaMono: performance.now(),
+    serverClockOffsetMs: 0,
+    otelOffset: 0,
+    agyFileSizes: new Map(),
+    transcriptCache: new Map(),
+    historyPct: [],
+    stats: { localDropEvents: 0, agyTurns: 0, agyBytes: 0, geminiRequests: 0, geminiTokens: 0 },
+    sync: { status: "pending", lastSuccessAt: null, lastError: null },
+    latest: null,
+  };
+  const opts = {
+    member: "WSL-Laptop",
+    account: "",
+    endpoint: "https://dashboard.example.com/api/family-usage/ingest",
+    token: "fqa_test_token_12345678901234567890123456789012",
+    otelFile: "",
+    demo: false,
+    agyPaths: { conversationDirs: [], brainDirs: [], orcaSessionRoots: [], metaFiles: [] },
+    agyBinaries: [],
+    fetchImpl: async (_url, init) => {
+      reportedPayloads.push(JSON.parse(init.body));
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({ accepted: true, serverTime: futureServerIso }),
+      };
+    },
+  };
+
+  const snap1 = await collectSample(state, opts);
+  assert.equal(snap1.sync.status, "ok");
+  assert.equal(snap1.sync.lastSuccessAt, futureServerIso);
+  assert.ok(state.serverClockOffsetMs > 40 * 60_000);
+
+  const snap2 = await collectSample(state, opts);
+  assert.ok(Date.parse(reportedPayloads[1].reportedAt) - Date.now() > 40 * 60_000);
+  assert.equal(snap2.sync.lastSuccessAt, futureServerIso);
 });

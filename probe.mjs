@@ -10,6 +10,39 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
+function execFileBounded(command, args, options = {}) {
+  const timeoutMs = Number(options.timeout) > 0 ? Number(options.timeout) : 10_000;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const child = execFile(
+      command,
+      args,
+      { ...options, timeout: timeoutMs, killSignal: "SIGKILL" },
+      (err, stdout, stderr) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(hardTimer);
+        if (err) reject(err);
+        else resolve({ stdout, stderr });
+      },
+    );
+    // Guard against orphaned subprocesses inheriting stdout/stderr pipes after timeout on Linux/WSL2
+    const hardTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Process already exited
+      }
+      const err = new Error(`Command timed out after ${timeoutMs}ms`);
+      err.code = "ETIMEDOUT";
+      reject(err);
+    }, timeoutMs + 1500);
+    hardTimer.unref?.();
+  });
+}
+
 const CSRF_TOKEN_RE = /--csrf_token(?:=|\s+)([^\s"']+)/;
 const PORT_FLAG_RE = /--(?:https?_server_port|server_port|extension_server_port)(?:=|\s+)(\d+)/;
 // Match `agy` / `agy.exe` / `agy.cmd` as the actual executable (supports subcommands like `agy acp` and spaces inside dirs).
@@ -48,7 +81,7 @@ export function parseListeningPorts(output) {
 }
 
 async function discoverUnixProcesses() {
-  const { stdout } = await execFileAsync("ps", ["-eo", "pid=,args="], { timeout: 3000 });
+  const { stdout } = await execFileBounded("ps", ["-eo", "pid=,args="], { timeout: 3000 });
   const candidates = [];
   for (const line of stdout.split(/\r?\n/)) {
     const parsed = parseProcessLine(line);
@@ -58,7 +91,7 @@ async function discoverUnixProcesses() {
   for (const proc of candidates) {
     let ports = [];
     try {
-      const { stdout: lsofOut } = await execFileAsync(
+      const { stdout: lsofOut } = await execFileBounded(
         "lsof",
         ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", String(proc.pid)],
         { timeout: 3000 },
@@ -339,7 +372,7 @@ export async function discoverAgyCliProcesses(platform = process.platform) {
       });
       return stdout.split(/\r?\n/).map(parseAgyCliLine).filter(Boolean);
     }
-    const { stdout } = await execFileAsync("ps", ["-eo", "pid=,args="], { timeout: 3000 });
+    const { stdout } = await execFileBounded("ps", ["-eo", "pid=,args="], { timeout: 3000 });
     return stdout.split(/\r?\n/).map(parseAgyCliLine).filter(Boolean);
   } catch {
     return [];
@@ -722,7 +755,7 @@ export async function queryAgyCliUsage(binCandidates, platform = process.platfor
   for (const bin of bins) {
     try {
       const spec = buildAgyUsageExecSpec(bin, platform);
-      const { stdout } = await execFileAsync(spec.command, spec.args, {
+      const { stdout } = await execFileBounded(spec.command, spec.args, {
         timeout: 12_000,
         maxBuffer: 1024 * 1024,
         windowsHide: true,

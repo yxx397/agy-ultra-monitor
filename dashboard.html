@@ -382,6 +382,8 @@
     let checkNoticeText = "";
     let checkNoticeTimer = null;
     let selectedQuotaId = null;
+    let consecutivePollErrors = 0;
+    let localDisconnected = false;
 
     function escapeHtml(str) {
       return String(str ?? "")
@@ -517,7 +519,12 @@
 
       const sumSync = document.getElementById("sumSync");
       const sumSyncSub = document.getElementById("sumSyncSub");
-      if (sync.status === "ok") {
+      if (localDisconnected) {
+        topDot.className = "dot off";
+        topStatus.textContent = "本机监控进程已断开（请检查后台服务或 WSL）";
+        sumSync.innerHTML = `<span class="dot off"></span>本机已断开`;
+        sumSyncSub.textContent = sync.lastSuccessAt ? `上次同步 ${fmtAgo(sync.lastSuccessAt)}` : "无法连接 127.0.0.1 监控进程";
+      } else if (sync.status === "ok") {
         topDot.className = "dot";
         topStatus.textContent = `已连接 ${host || "远端看板"} · ${fmtAgo(sync.lastSuccessAt)}`;
         sumSync.innerHTML = `<span class="dot"></span>正常同步`;
@@ -618,11 +625,19 @@
       try {
         const res = await fetch(checkUpdate ? "/api/local-status?checkUpdate=1" : "/api/local-status", { cache: "no-store" });
         if (res.ok) {
+          consecutivePollErrors = 0;
+          localDisconnected = false;
           snapshot = await res.json();
           render();
+          return;
         }
+        throw new Error(`HTTP ${res.status}`);
       } catch {
-        // Ignore transient local poll failure
+        consecutivePollErrors += 1;
+        if (consecutivePollErrors >= 2 && !localDisconnected) {
+          localDisconnected = true;
+          render();
+        }
       }
     }
 

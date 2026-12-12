@@ -1,6 +1,6 @@
 {
   "name": "agy-ultra-monitor",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "type": "module",
   "description": "Zero-dependency local quota & token dashboard for Google AI Ultra 20x / Pro, Antigravity CLI, Orca, and Antigravity IDE",

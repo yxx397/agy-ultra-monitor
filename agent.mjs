@@ -233,8 +233,20 @@ export function buildIdempotencyKey(memberName, reportedAtIso, digest) {
     .slice(0, 32);
 }
 
+export function parseServerTimeMs(bodyData, headerDate) {
+  const fromBody = typeof bodyData?.serverTime === "string" ? Date.parse(bodyData.serverTime) : Number.NaN;
+  if (Number.isFinite(fromBody)) return fromBody;
+  const fromHeader = typeof headerDate === "string" ? Date.parse(headerDate) : Number.NaN;
+  return Number.isFinite(fromHeader) ? fromHeader : null;
+}
+
+export function getCalibratedNowIso(clockOffsetMs = 0, nowMs = Date.now()) {
+  const safeOffset = Number.isFinite(clockOffsetMs) ? clockOffsetMs : 0;
+  return new Date(nowMs + safeOffset).toISOString();
+}
+
 export async function collectSample(state, opts) {
-  const nowIso = new Date().toISOString();
+  const nowIso = getCalibratedNowIso(state.serverClockOffsetMs || 0);
   let antigravity = { status: "not_running", pid: null, port: null, method: null, accountEmail: null, models: [] };
 
   if (opts.demo) {
@@ -281,8 +293,9 @@ export async function collectSample(state, opts) {
   state.stats.geminiRequests += otel.requestCount;
   state.stats.geminiTokens += otel.totalTokens;
 
+  const monoNow = performance.now();
   const shouldRefreshAgyQuota = !opts.demo
-    && (!state.lastAgyQuotaAt || Date.now() - state.lastAgyQuotaAt >= 60_000);
+    && (!state.lastAgyQuotaMono || monoNow < state.lastAgyQuotaMono || monoNow - state.lastAgyQuotaMono >= 60_000);
 
   const agyPaths = opts.agyPaths || defaultAgyStatePaths();
   const [agyProcs, agyActivity, agyQuotaResult, transcriptTokens] = await Promise.all([
@@ -294,7 +307,7 @@ export async function collectSample(state, opts) {
       : probeAgyTranscriptTokens(agyPaths, state.transcriptCache),
   ]);
   if (shouldRefreshAgyQuota) {
-    state.lastAgyQuotaAt = Date.now();
+    state.lastAgyQuotaMono = performance.now();
     if (agyQuotaResult) state.agyQuota = agyQuotaResult;
   }
 
@@ -381,9 +394,18 @@ export async function collectSample(state, opts) {
       geminiTokensDelta: otel.totalTokens,
       hookTokensTotal: totalHookTokens,
       effectiveModels,
+      fetchImpl: opts.fetchImpl,
     });
-    state.sync = syncResult;
-    snapshot.sync = { ...syncResult };
+    if (typeof syncResult.clockOffsetMs === "number" && Number.isFinite(syncResult.clockOffsetMs)) {
+      state.serverClockOffsetMs = Math.abs(syncResult.clockOffsetMs) >= 5_000 ? syncResult.clockOffsetMs : 0;
+    }
+    const publicSync = {
+      status: syncResult.status,
+      lastSuccessAt: syncResult.lastSuccessAt,
+      lastError: syncResult.lastError,
+    };
+    state.sync = publicSync;
+    snapshot.sync = { ...publicSync };
   }
 
   state.latest = snapshot;
@@ -426,7 +448,8 @@ async function pushRemoteSnapshot(endpoint, token, snapshot, intervalDelta) {
   };
 
   try {
-    const res = await fetch(endpoint, {
+    const fetchFn = intervalDelta.fetchImpl || fetch;
+    const res = await fetchFn(endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -435,15 +458,20 @@ async function pushRemoteSnapshot(endpoint, token, snapshot, intervalDelta) {
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(5000),
     });
+    const localAfterMs = Date.now();
+    const bodyData = await res.json().catch(() => null);
+    const serverMs = parseServerTimeMs(bodyData, res.headers?.get?.("date"));
+    const clockOffsetMs = serverMs !== null ? serverMs - localAfterMs : null;
     if (!res.ok) {
       const msg = `HTTP ${res.status}`;
       console.warn(`[agy-monitor] Remote ingest returned ${msg}`);
-      return { status: "error", lastSuccessAt: null, lastError: msg };
+      return { status: "error", lastSuccessAt: null, lastError: msg, clockOffsetMs };
     }
-    return { status: "ok", lastSuccessAt: new Date().toISOString(), lastError: null };
+    const successIso = serverMs !== null ? new Date(serverMs).toISOString() : new Date(localAfterMs).toISOString();
+    return { status: "ok", lastSuccessAt: successIso, lastError: null, clockOffsetMs };
   } catch (err) {
     console.warn(`[agy-monitor] Remote ingest unreachable: ${err.message}`);
-    return { status: "error", lastSuccessAt: null, lastError: err.message };
+    return { status: "error", lastSuccessAt: null, lastError: err.message, clockOffsetMs: null };
   }
 }
 
@@ -676,7 +704,8 @@ async function main() {
     prevModels: [],
     prevAgyModels: [],
     agyQuota: null,
-    lastAgyQuotaAt: 0,
+    lastAgyQuotaMono: 0,
+    serverClockOffsetMs: 0,
     otelOffset: 0,
     agyFileSizes: new Map(),
     transcriptCache: new Map(),
@@ -701,8 +730,10 @@ async function main() {
 
   let server = null;
   let timer = null;
+  let stopped = false;
   const shutdown = () => {
-    if (timer) clearInterval(timer);
+    stopped = true;
+    if (timer) clearTimeout(timer);
     if (server) server.close(() => process.exit(0));
     else process.exit(0);
   };
@@ -724,7 +755,8 @@ async function main() {
           updatedCommits: res.updatedCommits,
           restarting: true,
           afterResponse: async () => {
-            if (timer) clearInterval(timer);
+            stopped = true;
+            if (timer) clearTimeout(timer);
             await scheduleAgentRestart(installDir);
           },
         };
@@ -739,11 +771,21 @@ async function main() {
     + (opts.endpoint ? ` · 上报至 ${opts.endpoint}` : " · 仅本机模式"),
   );
 
-  timer = setInterval(() => {
-    collectSample(state, opts).catch((err) => {
-      console.warn(`[agy-monitor] Probe error: ${err.message}`);
-    });
-  }, opts.intervalSec * 1000);
+  // Single-flight recursive timer prevents overlapping probes when a child command or host sleep stalls
+  const scheduleNextSample = () => {
+    if (stopped) return;
+    timer = setTimeout(async () => {
+      if (stopped) return;
+      try {
+        await collectSample(state, opts);
+      } catch (err) {
+        console.warn(`[agy-monitor] Probe error: ${err?.message || err}`);
+      } finally {
+        scheduleNextSample();
+      }
+    }, opts.intervalSec * 1000);
+  };
+  scheduleNextSample();
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 }
