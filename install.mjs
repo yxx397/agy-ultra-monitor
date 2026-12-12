@@ -960,17 +960,18 @@ export async function scheduleAgentRestart(installDir = join(os.homedir(), ".agy
     const uid = typeof process.getuid === "function" ? process.getuid() : null;
     const plistPath = join(os.homedir(), "Library", "LaunchAgents", "com.agy-ultra-monitor.agent.plist");
     if (uid !== null && existsSync(plistPath)) {
+      const target = `gui/${uid}/com.agy-ultra-monitor.agent`;
+      // NEVER call `launchctl bootout` from inside the launchd-managed process itself:
+      // bootout immediately sends SIGTERM to this process before any subsequent bootstrap can run.
       try {
-        await execFileAsync("launchctl", ["bootout", `gui/${uid}/com.agy-ultra-monitor.agent`]).catch(() => {});
-        await execFileAsync("launchctl", ["bootstrap", `gui/${uid}`, plistPath]);
-        // Safety exit if current process was started manually outside launchd
+        await execFileAsync("launchctl", ["kickstart", "-k", target]);
         setTimeout(() => process.exit(0), 1200).unref();
-        return { mode: "launchd-bootstrap" };
+        return { mode: "launchd-kickstart" };
       } catch {
         try {
-          await execFileAsync("launchctl", ["kickstart", "-k", `gui/${uid}/com.agy-ultra-monitor.agent`]);
+          await execFileAsync("launchctl", ["bootstrap", `gui/${uid}`, plistPath]);
           setTimeout(() => process.exit(0), 1200).unref();
-          return { mode: "launchd-kickstart" };
+          return { mode: "launchd-bootstrap" };
         } catch {
           // Fall through to detached respawn
         }

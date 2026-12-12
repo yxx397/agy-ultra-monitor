@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.6] - 2026-12-13
+
+### Fixed
+- **修复 macOS 热更新重启自杀缺陷**：移除 `scheduleAgentRestart` 中在被 `launchd` 托管进程内部调用的 `launchctl bootout`（会立即 `SIGTERM` 终止自身导致后续 `bootstrap` 无法执行），恢复为先 `launchctl kickstart -k`、仅在未加载时 `bootstrap`，确保 macOS 后台无感升级稳定重启。
+
 ## [1.2.5] - 2026-12-13
 
 ### Added

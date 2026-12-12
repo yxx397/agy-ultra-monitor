@@ -1307,6 +1307,14 @@ test("v1.2.4 audit fixes: quota sanitization, remainingPct=1, incremental transc
     await appendFile(tFile, `${JSON.stringify({ created_at: "2026-12-13T02:00:00Z", input_tokens: 3000, output_tokens: 1000, cache_read_tokens: 0 })}\n`, "utf8");
     const r2 = await probeAgyTranscriptTokens(paths, r1.nextCache, now);
     assert.equal(r2.daily["2026-12-13"].totalTokens, 6000);
+
+    // 7. scheduleAgentRestart must NEVER invoke `launchctl bootout` on itself (kills launchd job before bootstrap runs)
+    const installSrc = await readFile(new URL("./install.mjs", import.meta.url), "utf8");
+    const restartIdx = installSrc.indexOf("export async function scheduleAgentRestart");
+    assert.ok(restartIdx > 0);
+    const restartFnBody = installSrc.slice(restartIdx, restartIdx + 1800);
+    assert.doesNotMatch(restartFnBody, /["']bootout["']/);
+    assert.match(restartFnBody, /["']kickstart["']/);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
