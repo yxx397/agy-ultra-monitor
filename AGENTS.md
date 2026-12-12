@@ -33,4 +33,4 @@
    - 宿主机休眠唤醒后用户立即打开 `127.0.0.1:4318` 时，`/api/local-status` 检测到缓存数据陈旧应立刻异步触发一次即时采样，避免用户盯着「56 分钟前」干等。
 4. **自动更新防炸与版本门禁**：
    - 后台自动更新默认开启（启动 90 秒后首次检查，之后每 30 分钟检查一次），升级文件必须先落入临时暂存目录，逐一校验 `version.json`、`dashboard.html` 与全部 `.mjs`（`node --check`）后再原子 `rename` 替换；同一版本失败自动冷却 30 分钟，避免网络异常引发重启死循环。
-   - 每次发版必须同步更新 `version.json`、`package.json`、`README.md`、`CHANGELOG.md`，并先通过 `npm run check` 与 `npm test` 再打 tag 推送。
+   - 每次发版必须同步更新 `version.json`、`package.json`、`README.md`、`CHANGELOG.md`，先通过 `npm run check` 与 `npm test`，打 tag 推送后再执行 `gh release create vX.Y.Z --latest` 同步更新 GitHub Releases 栏。
