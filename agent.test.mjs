@@ -1146,8 +1146,9 @@ test("runWithWatchdog bounds stalled probes and /api/local-status triggers wake 
 });
 
 test("ingest latestAgentVersion triggers immediate auto-upgrade and bypasses stale GitHub CDN via mirror fallback", async () => {
-  // 1. collectSample invokes onRemoteVersion immediately when ingest returns latestAgentVersion
+  // 1. collectSample sends agentVersion and invokes onRemoteVersion immediately when ingest returns latestAgentVersion
   let hintedFromIngest = null;
+  let sentIngestBody = null;
   const state = {
     prevModels: [],
     prevAgyModels: [],
@@ -1169,17 +1170,22 @@ test("ingest latestAgentVersion triggers immediate auto-upgrade and bypasses sta
     token: "fqa_test_token_12345678901234567890123456789012",
     otelFile: "",
     demo: false,
+    runningVersion: "1.2.5",
     agyPaths: { conversationDirs: [], brainDirs: [], orcaSessionRoots: [], metaFiles: [] },
     agyBinaries: [],
     onRemoteVersion: (ver) => { hintedFromIngest = ver; },
-    fetchImpl: async () => ({
-      ok: true,
-      status: 200,
-      headers: { get: () => null },
-      json: async () => ({ accepted: true, serverTime: new Date().toISOString(), latestAgentVersion: "1.2.3" }),
-    }),
+    fetchImpl: async (_url, init) => {
+      sentIngestBody = JSON.parse(init.body);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({ accepted: true, serverTime: new Date().toISOString(), latestAgentVersion: "1.2.3" }),
+      };
+    },
   });
   assert.equal(hintedFromIngest, "1.2.3");
+  assert.equal(sentIngestBody.agentVersion, "1.2.5");
 
   // 2. runAutoUpdateCheck uses hintedLatestVersion without calling checkVersionFn
   let checkCalled = 0;

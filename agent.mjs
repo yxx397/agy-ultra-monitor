@@ -460,6 +460,7 @@ export async function collectSample(state, opts) {
     memberName: sanitizeSafeText(opts.member, 80, "device"),
     familyAccount: opts.account || antigravity.accountEmail || agyCli.accountEmail || null,
     platform: sanitizeSafeText(`${process.platform}/${process.arch}`, 40, "unknown"),
+    agentVersion: parseSemverTag(opts.runningVersion) || readLocalVersion(),
     updatedAt: nowIso,
     endpoint: opts.endpoint || null,
     geminiTelemetryPath: opts.otelFile || null,
@@ -515,8 +516,9 @@ async function pushRemoteSnapshot(endpoint, token, snapshot, intervalDelta) {
     memberName: snapshot.memberName,
     familyAccount: snapshot.familyAccount,
     platform: snapshot.platform,
+    agentVersion: snapshot.agentVersion,
     reportedAt: snapshot.updatedAt,
-    idempotencyKey: buildIdempotencyKey(snapshot.memberName, snapshot.updatedAt, `${modelsDigest}|${agyDigest}|${otelDigest}`),
+    idempotencyKey: buildIdempotencyKey(snapshot.memberName, snapshot.updatedAt, `${snapshot.agentVersion || ""}|${modelsDigest}|${agyDigest}|${otelDigest}`),
     antigravity: {
       status: snapshot.antigravity.status,
       accountEmail: snapshot.antigravity.accountEmail,
@@ -864,6 +866,7 @@ async function main() {
   }
 
   const runningVersion = readLocalVersion();
+  opts.runningVersion = runningVersion;
   const state = {
     prevModels: [],
     prevAgyModels: [],

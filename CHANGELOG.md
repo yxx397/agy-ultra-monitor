@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.5] - 2026-12-13
+
+### Added
+- **上报客户端版本号**：心跳上报 `POST /api/family-usage/ingest` 新增 `agentVersion` 字段（如 `"1.2.5"`）并纳入幂等键摘要，便于远端家庭组管理面板实时展示各成员设备的客户端版本与升级进度。
+
 ## [1.2.4] - 2026-12-13
 
 ### Fixed
