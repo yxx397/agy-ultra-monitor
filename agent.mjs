@@ -25,6 +25,7 @@ const VERSION_FORCE_MIN_INTERVAL_MS = 3_000;
 const AUTO_UPDATE_INITIAL_DELAY_MS = 90_000;
 const AUTO_UPDATE_INTERVAL_MS = 30 * 60_000;
 const AUTO_UPDATE_FAILURE_COOLDOWN_MS = 30 * 60_000;
+const SAMPLE_WATCHDOG_MS = 25_000;
 
 export function readLocalVersion(dir = __dirname) {
   try {
@@ -516,6 +517,34 @@ async function pushRemoteSnapshot(endpoint, token, snapshot, intervalDelta) {
   }
 }
 
+export function runWithWatchdog(taskFn, timeoutMs = SAMPLE_WATCHDOG_MS) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`Sample timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    Promise.resolve()
+      .then(taskFn)
+      .then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(res);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+  });
+}
+
 export async function startUiServer(state, port, allowEphemeralFallback = false, onUninstall, onUpgrade, versionOpts = {}) {
   const html = await readFile(join(__dirname, "dashboard.html"), "utf8");
   const startedAt = state.startedAt || new Date().toISOString();
@@ -564,6 +593,13 @@ export async function startUiServer(state, port, allowEphemeralFallback = false,
     }
     const url = new URL(req.url || "/", "http://127.0.0.1");
     if (req.method === "GET" && url.pathname === "/api/local-status") {
+      if (typeof versionOpts.onStaleRequest === "function") {
+        const lastUpdatedMs = Date.parse(state.latest?.updatedAt || "");
+        const staleThresholdMs = Number(versionOpts.staleThresholdMs) > 0 ? Number(versionOpts.staleThresholdMs) : 45_000;
+        if (!Number.isFinite(lastUpdatedMs) || Date.now() - lastUpdatedMs >= staleThresholdMs) {
+          void Promise.resolve(versionOpts.onStaleRequest()).catch(() => {});
+        }
+      }
       const forceCheck = url.searchParams.get("checkUpdate") === "1";
       const respond = (ver) => {
         res.writeHead(200, {
@@ -774,6 +810,8 @@ async function main() {
   let timer = null;
   let autoUpdateTimer = null;
   let stopped = false;
+  let sampleInFlight = false;
+  let lastSampleStartMs = 0;
   const installDir = dirname(opts.configPath);
   const shutdown = () => {
     stopped = true;
@@ -781,6 +819,20 @@ async function main() {
     if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
     if (server) server.close(() => process.exit(0));
     else process.exit(0);
+  };
+
+  const runBoundedSample = async () => {
+    if (stopped) return;
+    if (sampleInFlight && Date.now() - lastSampleStartMs < SAMPLE_WATCHDOG_MS + 5_000) return;
+    sampleInFlight = true;
+    lastSampleStartMs = Date.now();
+    try {
+      await runWithWatchdog(() => collectSample(state, opts), SAMPLE_WATCHDOG_MS);
+    } catch (err) {
+      console.warn(`[agy-monitor] Probe error: ${err?.message || err}`);
+    } finally {
+      sampleInFlight = false;
+    }
   };
 
   if (!opts.noUi) {
@@ -806,6 +858,10 @@ async function main() {
           },
         };
       },
+      {
+        staleThresholdMs: Math.max(45_000, opts.intervalSec * 1500),
+        onStaleRequest: runBoundedSample,
+      },
     );
     const addr = server.address();
     const activePort = typeof addr === "object" && addr ? addr.port : opts.uiPort;
@@ -817,18 +873,13 @@ async function main() {
     + (!opts.demo ? " · 已启用后台自动更新" : ""),
   );
 
-  // Single-flight recursive timer prevents overlapping probes when a child command or host sleep stalls
+  // Single-flight recursive timer with watchdog prevents sleep/wake or hung sockets from ever stalling sync
   const scheduleNextSample = () => {
     if (stopped) return;
     timer = setTimeout(async () => {
       if (stopped) return;
-      try {
-        await collectSample(state, opts);
-      } catch (err) {
-        console.warn(`[agy-monitor] Probe error: ${err?.message || err}`);
-      } finally {
-        scheduleNextSample();
-      }
+      await runBoundedSample();
+      scheduleNextSample();
     }, opts.intervalSec * 1000);
   };
   scheduleNextSample();

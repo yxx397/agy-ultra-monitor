@@ -149,7 +149,7 @@ export function pickSafeProxyEnv(sourceEnv = process.env) {
 }
 
 export function buildLaunchdPlist({ nodePath, agentPath, logPath, pathEnv, proxyEnv = {} }) {
-  const mergedPath = [pathEnv, join(os.homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+  const mergedPath = [pathEnv, join(os.homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
     .filter(Boolean)
     .join(":");
   const safeProxy = pickSafeProxyEnv(proxyEnv);

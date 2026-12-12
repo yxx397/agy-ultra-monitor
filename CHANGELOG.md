@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.1] - 2026-12-13
+
+### Fixed
+- **Antigravity 桌面版（macOS）配额探测修复**：`launchd` 环境变量补齐 `/usr/sbin` 与 `/sbin`，`probe.mjs` 改用 `ps -ww` 与 `/usr/sbin/lsof` 避免无 TTY 截断 `--csrf_token` 或找不到 `lsof`；桌面版 Connect-RPC 补齐标准 `metadata` 请求体并兼容 `groups/buckets` 响应结构；未安装 `agy` CLI 时在本机看板给出中文桌面版诊断说明。
+- **休眠唤醒卡死防护与打开 127 即时刷新**：采样循环增加 25 秒顶层看门狗超时，本地 RPC 补齐 `close`/`error` 与硬超时兜底，防止跨休眠半开连接阻塞后续上报；访问 `/api/local-status` 发现快照陈旧时立刻触发异步采样刷新。
+
 ## [1.2.0] - 2026-12-12
 
 ### Added

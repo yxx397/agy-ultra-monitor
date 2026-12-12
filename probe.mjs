@@ -81,24 +81,28 @@ export function parseListeningPorts(output) {
 }
 
 async function discoverUnixProcesses() {
-  const { stdout } = await execFileBounded("ps", ["-eo", "pid=,args="], { timeout: 3000 });
+  const { stdout } = await execFileBounded("ps", ["-ww", "-eo", "pid=,args="], { timeout: 3000 });
   const candidates = [];
   for (const line of stdout.split(/\r?\n/)) {
     const parsed = parseProcessLine(line);
     if (parsed) candidates.push(parsed);
   }
+  const lsofBins = process.platform === "darwin" ? ["/usr/sbin/lsof", "lsof"] : ["lsof", "/usr/sbin/lsof"];
   const results = [];
   for (const proc of candidates) {
     let ports = [];
-    try {
-      const { stdout: lsofOut } = await execFileBounded(
-        "lsof",
-        ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", String(proc.pid)],
-        { timeout: 3000 },
-      );
-      ports = parseListeningPorts(lsofOut);
-    } catch {
-      // Fallback to hinted port if lsof is unavailable or restricted
+    for (const lsofBin of lsofBins) {
+      try {
+        const { stdout: lsofOut } = await execFileBounded(
+          lsofBin,
+          ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", String(proc.pid)],
+          { timeout: 3000 },
+        );
+        ports = parseListeningPorts(lsofOut);
+        if (ports.length) break;
+      } catch {
+        // Try next lsof candidate or fall back to hinted port
+      }
     }
     if (!ports.length && proc.hintedPort) ports = [proc.hintedPort];
     if (ports.length) results.push({ pid: proc.pid, csrfToken: proc.csrfToken, ports });
@@ -151,6 +155,9 @@ export function extractAccountEmail(payload) {
 
 export function normalizeQuotaResponse(payload) {
   if (!payload || typeof payload !== "object") return [];
+  const groupedBuckets = normalizeAgyUsagePayload(payload);
+  if (groupedBuckets.length > 0) return groupedBuckets;
+
   const rawModels =
     payload.userStatus?.cascadeModelConfigData?.clientModelConfigs
     ?? payload.cascadeModelConfigData?.clientModelConfigs
@@ -167,6 +174,8 @@ export function normalizeQuotaResponse(payload) {
     const rawFrac = info.remainingFraction ?? info.remaining_fraction ?? info.remainingPct;
     if (typeof rawFrac !== "number" || !Number.isFinite(rawFrac)) continue;
     const remainingPct = rawFrac > 1 ? Math.min(100, Math.max(0, rawFrac)) : Math.min(100, Math.max(0, rawFrac * 100));
+    const roundedRemaining = Number(remainingPct.toFixed(1));
+    const usedPct = Number((100 - roundedRemaining).toFixed(1));
     const label = String(item.label ?? item.displayName ?? item.modelOrAlias?.model ?? item.modelId ?? "Unknown").trim();
     const modelId = String(item.modelOrAlias?.model ?? item.modelId ?? label).trim();
     const resetAt = typeof info.resetTime === "string" ? info.resetTime : typeof info.resetAt === "string" ? info.resetAt : null;
@@ -175,7 +184,8 @@ export function normalizeQuotaResponse(payload) {
       seen.set(label, {
         modelId,
         label,
-        remainingPct: Number(remainingPct.toFixed(1)),
+        remainingPct: roundedRemaining,
+        usedPct,
         resetAt,
       });
     }
@@ -185,6 +195,13 @@ export function normalizeQuotaResponse(payload) {
 
 function loopbackPostJson(scheme, port, path, headers, bodyText, timeoutMs = 2500) {
   return new Promise((resolve) => {
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      resolve(val);
+    };
     const client = scheme === "https" ? https : http;
     const req = client.request({
       hostname: "127.0.0.1",
@@ -202,25 +219,40 @@ function loopbackPostJson(scheme, port, path, headers, bodyText, timeoutMs = 250
       res.on("data", (chunk) => chunks.push(chunk));
       res.on("end", () => {
         if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
-          resolve(null);
+          done(null);
           return;
         }
         try {
-          resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+          done(JSON.parse(Buffer.concat(chunks).toString("utf8")));
         } catch {
-          resolve(null);
+          done(null);
         }
       });
+      res.on("close", () => done(null));
+      res.on("error", () => done(null));
     });
+    const hardTimer = setTimeout(() => {
+      req.destroy();
+      done(null);
+    }, timeoutMs + 500);
+    hardTimer.unref?.();
     req.setTimeout(timeoutMs, () => {
       req.destroy();
-      resolve(null);
+      done(null);
     });
-    req.on("error", () => resolve(null));
+    req.on("error", () => done(null));
     req.write(bodyText);
     req.end();
   });
 }
+
+const IDE_RPC_BODY = JSON.stringify({
+  metadata: {
+    ideName: "antigravity",
+    extensionName: "antigravity",
+    locale: "en",
+  },
+});
 
 async function postConnectRpc(port, csrfToken, method) {
   const path = `/exa.language_server_pb.LanguageServerService/${method}`;
@@ -229,8 +261,8 @@ async function postConnectRpc(port, csrfToken, method) {
     "Connect-Protocol-Version": "1",
     "x-codeium-csrf-token": csrfToken,
   };
-  for (const scheme of ["http", "https"]) {
-    const json = await loopbackPostJson(scheme, port, path, headers, "{}");
+  for (const scheme of ["https", "http"]) {
+    const json = await loopbackPostJson(scheme, port, path, headers, IDE_RPC_BODY);
     if (!json) continue;
     const models = normalizeQuotaResponse(json);
     if (models.length > 0) {
@@ -372,7 +404,7 @@ export async function discoverAgyCliProcesses(platform = process.platform) {
       });
       return stdout.split(/\r?\n/).map(parseAgyCliLine).filter(Boolean);
     }
-    const { stdout } = await execFileBounded("ps", ["-eo", "pid=,args="], { timeout: 3000 });
+    const { stdout } = await execFileBounded("ps", ["-ww", "-eo", "pid=,args="], { timeout: 3000 });
     return stdout.split(/\r?\n/).map(parseAgyCliLine).filter(Boolean);
   } catch {
     return [];
@@ -715,12 +747,15 @@ export function parseMacSystemProxy(scutilOutput) {
 
 export async function detectMacSystemProxyEnv(platform = process.platform) {
   if (platform !== "darwin") return null;
-  try {
-    const { stdout } = await execFileBounded("scutil", ["--proxy"], { timeout: 2500 });
-    return parseMacSystemProxy(stdout);
-  } catch {
-    return null;
+  for (const bin of ["/usr/sbin/scutil", "scutil"]) {
+    try {
+      const { stdout } = await execFileBounded(bin, ["--proxy"], { timeout: 2500 });
+      return parseMacSystemProxy(stdout);
+    } catch {
+      // Try next scutil path
+    }
   }
+  return null;
 }
 
 export async function findAgyBinaries(platform = process.platform, homeDir = os.homedir()) {

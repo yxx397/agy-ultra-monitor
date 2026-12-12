@@ -19,7 +19,7 @@ import {
   queryAgyCliUsage,
   readGeminiTelemetryDelta,
 } from "./probe.mjs";
-import { buildIdempotencyKey, checkRemoteVersion, collectSample, compareSemver, getCalibratedNowIso, isAllowedLoopbackHost, overlayLiveHookTelemetry, parseArgs, parseServerTimeMs, readLocalVersion, resolveIngestEndpoint, runAutoUpdateCheck, startUiServer } from "./agent.mjs";
+import { buildIdempotencyKey, checkRemoteVersion, collectSample, compareSemver, getCalibratedNowIso, isAllowedLoopbackHost, overlayLiveHookTelemetry, parseArgs, parseServerTimeMs, readLocalVersion, resolveIngestEndpoint, runAutoUpdateCheck, runWithWatchdog, startUiServer } from "./agent.mjs";
 import { assertSafeInstallDir, buildLaunchdPlist, buildWindowsVbs, configureAgyStatuslineHook, decodePairingCode, encodePairingCode, isValidPairingCodeFormat, normalizePairingCode, pickSafeProxyEnv, resolveServerOrigin, restoreAgyStatuslineHook, runInstaller, runSelfUpgrade, syncRepoBeforeInstall } from "./install.mjs";
 import { isSafeUpstreamFile, recordStatuslinePayload } from "./statusline-hook.mjs";
 
@@ -54,9 +54,19 @@ test("normalizeQuotaResponse maps fraction and percentage consistently", () => {
     },
   });
   assert.deepEqual(models, [
-    { modelId: "gemini-2.5-pro", label: "Gemini 2.5 Pro", remainingPct: 68.4, resetAt: "2026-12-10T18:00:00Z" },
-    { modelId: "claude-sonnet-4.5", label: "Claude Sonnet 4.5", remainingPct: 64, resetAt: "2026-12-10T18:00:00Z" },
+    { modelId: "gemini-2.5-pro", label: "Gemini 2.5 Pro", remainingPct: 68.4, usedPct: 31.6, resetAt: "2026-12-10T18:00:00Z" },
+    { modelId: "claude-sonnet-4.5", label: "Claude Sonnet 4.5", remainingPct: 64, usedPct: 36, resetAt: "2026-12-10T18:00:00Z" },
   ]);
+  const grouped = normalizeQuotaResponse({
+    groups: [
+      {
+        name: "Gemini Models",
+        buckets: [{ id: "gemini-5h", window: "5h", remaining_fraction: 0.75, reset_time: "2026-12-13T05:00:00Z" }],
+      },
+    ],
+  });
+  assert.equal(grouped.length, 1);
+  assert.equal(grouped[0].usedPct, 25);
 });
 
 test("computePoolDelta distinguishes consumption drops from window resets", () => {
@@ -955,6 +965,7 @@ test("macOS system proxy parsing, safe launchd proxy env, and queryAgyCliUsage p
   });
   assert.ok(plist.includes("<key>HTTPS_PROXY</key>"));
   assert.ok(plist.includes("<string>http://127.0.0.1:7890</string>"));
+  assert.ok(plist.includes("/usr/sbin"));
   assert.ok(!plist.includes("secret"));
 
   let attempts = 0;
@@ -1076,5 +1087,39 @@ test("runAutoUpdateCheck upgrades automatically on new version, cools down on fa
     assert.equal(await readFile(join(tmpDir, "agent.mjs"), "utf8"), "export const ok = true;\n");
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("runWithWatchdog bounds stalled probes and /api/local-status triggers wake refresh when snapshot is stale", async () => {
+  await assert.rejects(
+    () => runWithWatchdog(() => new Promise(() => {}), 40),
+    /Sample timed out/,
+  );
+  const okVal = await runWithWatchdog(async () => "ok", 500);
+  assert.equal(okVal, "ok");
+
+  let staleRefreshCalls = 0;
+  const srv = await startUiServer(
+    {
+      latest: { memberName: "Mini", updatedAt: new Date(Date.now() - 120_000).toISOString() },
+      startedAt: new Date().toISOString(),
+    },
+    0,
+    true,
+    null,
+    null,
+    {
+      skipInitialCheck: true,
+      staleThresholdMs: 45_000,
+      onStaleRequest: () => { staleRefreshCalls += 1; },
+    },
+  );
+  try {
+    const { port } = srv.address();
+    const res = await fetch(`http://127.0.0.1:${port}/api/local-status`);
+    assert.equal(res.status, 200);
+    assert.equal(staleRefreshCalls, 1);
+  } finally {
+    await new Promise((r) => srv.close(r));
   }
 });
