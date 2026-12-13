@@ -20,6 +20,7 @@ import { runSelfUpgrade, runUninstaller, scheduleAgentRestart } from "./install.
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const GITHUB_VERSION_URL = "https://raw.githubusercontent.com/yxx397/agy-ultra-monitor/main/version.json";
+const GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/yxx397/agy-ultra-monitor/releases/latest";
 const VERSION_CACHE_TTL_MS = 10 * 60_000;
 const VERSION_FAIL_RETRY_MS = 30_000;
 const VERSION_FORCE_MIN_INTERVAL_MS = 3_000;
@@ -51,31 +52,41 @@ export function compareSemver(a, b) {
 
 export async function checkRemoteVersion({
   currentVersion = readLocalVersion(),
-  serverOrigin = "",
   fetchImpl = fetch,
 } = {}) {
-  const sources = [{ url: GITHUB_VERSION_URL, source: "github" }];
-  if (serverOrigin) {
-    sources.push({ url: `${serverOrigin.replace(/\/+$/, "")}/family-agent/version.json`, source: "server" });
-  }
   const ts = Date.now();
+  const sources = [
+    {
+      url: GITHUB_LATEST_RELEASE_URL,
+      source: "github-release",
+      headers: { Accept: "application/vnd.github+json", "User-Agent": "agy-ultra-monitor" },
+      extract: (data) => (typeof data?.tag_name === "string" ? data.tag_name : ""),
+    },
+    {
+      url: `${GITHUB_VERSION_URL}?t=${ts}`,
+      source: "github",
+      headers: undefined,
+      extract: (data) => (typeof data?.version === "string" ? data.version : ""),
+    },
+  ];
   const results = await Promise.all(sources.map(async (item) => {
     try {
-      const res = await fetchImpl(`${item.url}?t=${ts}`, {
+      const res = await fetchImpl(item.url, {
         cache: "no-store",
+        ...(item.headers ? { headers: item.headers } : {}),
         signal: AbortSignal.timeout(4000),
       });
       if (!res.ok) return null;
       const data = await res.json();
-      const latest = typeof data?.version === "string" ? data.version.trim().replace(/^v/i, "") : "";
-      if (!/^\d+\.\d+\.\d+/.test(latest)) return null;
+      const latest = item.extract(data).trim().replace(/^v/i, "");
+      if (!/^\d+\.\d+\.\d+$/.test(latest)) return null;
       return { latest, source: item.source };
     } catch {
       return null;
     }
   }));
 
-  // Pick the highest semver across all responding sources so stale CDN caches never hide a newer release
+  // Pick the highest semver across GitHub Releases API (uncached) and raw main/version.json
   let best = null;
   for (const r of results) {
     if (!r) continue;

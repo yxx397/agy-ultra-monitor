@@ -57,6 +57,7 @@ const forbiddenPatterns = [
 
 const allowedHosts = new Set([
   "github.com",
+  "api.github.com",
   "raw.githubusercontent.com",
   "img.shields.io",
   "nodejs.org",

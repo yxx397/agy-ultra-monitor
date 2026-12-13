@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.2] - 2026-12-13
+
+### Security
+- **严格锁定仅从 GitHub 精确不可变标签拉取更新**：彻底移除从远端同步服务端镜像下载可执行代码的回退路径。版本检查改为仅查 GitHub Releases API 与 `raw.githubusercontent.com`；自动/手动升级改为仅从 `https://raw.githubusercontent.com/yxx397/agy-ultra-monitor/vX.Y.Z/` 精确 tag 拉取并校验 `version.json` 与标签一致，既绕开 `main` 分支 CDN 缓存、保持 30 秒极速更新，又确保 100% 只执行 GitHub 公开源码。
+
 ## [1.3.1] - 2026-12-13
 
 ### Changed

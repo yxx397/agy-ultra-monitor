@@ -13,7 +13,9 @@ const execFileAsync = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const RUNTIME_FILES = ["probe.mjs", "agent.mjs", "install.mjs", "statusline-hook.mjs", "dashboard.html", "version.json"];
 
-const GITHUB_RAW_BASE = "https://raw.githubusercontent.com/yxx397/agy-ultra-monitor/main";
+const GITHUB_RAW_REPO = "https://raw.githubusercontent.com/yxx397/agy-ultra-monitor";
+const GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/yxx397/agy-ultra-monitor/releases/latest";
+const SEMVER_TAG_RE = /^v?(\d+\.\d+\.\d+)$/i;
 const RAW_PAIRING_KEY_RE = /^famj_[a-zA-Z0-9_-]{20,80}$/;
 const BUNDLED_PAIRING_RE = /^agp_[a-zA-Z0-9_-]{16,512}$/;
 
@@ -796,58 +798,55 @@ export async function runSelfUpgrade(
     }
 
     if (source !== "git") {
-      const ts = Date.now();
-      const remotes = [{ src: "github", base: GITHUB_RAW_BASE }];
-      if (serverOrigin) remotes.push({ src: "server", base: `${serverOrigin}/family-agent` });
-
-      let downloadedFrom = "";
-      let lastErr = "";
-      for (const remote of remotes) {
-        try {
-          // Verify version.json first so a stale CDN cache (e.g. GitHub raw) falls back to the fresh mirror
-          const verRes = await fetchImpl(`${remote.base}/version.json?t=${ts}`, { cache: "no-store", signal: AbortSignal.timeout(10_000) });
-          if (!verRes.ok) {
-            lastErr = `${remote.base}/version.json (${verRes.status})`;
-            continue;
-          }
-          const verText = await verRes.text();
-          if (targetVersion) {
-            let remoteVer = "";
-            try {
-              const parsed = JSON.parse(verText);
-              remoteVer = typeof parsed?.version === "string" ? parsed.version.trim().replace(/^v/i, "") : "";
-            } catch {
-              remoteVer = "";
-            }
-            if (!remoteVer || compareSemverLocal(remoteVer, targetVersion) < 0) {
-              lastErr = `${remote.base} still serving v${remoteVer || "unknown"} (< v${targetVersion})`;
-              continue;
-            }
-          }
-          await writeFile(join(stageDir, "version.json"), verText, "utf8");
-
-          let allFilesOk = true;
-          for (const file of RUNTIME_FILES) {
-            if (file === "version.json") continue;
-            const url = `${remote.base}/${file}?t=${ts}`;
-            const res = await fetchImpl(url, { cache: "no-store", signal: AbortSignal.timeout(10_000) });
-            if (!res.ok) {
-              lastErr = `${url} (${res.status})`;
-              allFilesOk = false;
-              break;
-            }
-            await writeFile(join(stageDir, file), await res.text(), "utf8");
-          }
-          if (allFilesOk) {
-            downloadedFrom = remote.src;
-            break;
-          }
-        } catch (err) {
-          lastErr = `${remote.base} (${err.message})`;
+      // Strictly download runtime code ONLY from immutable GitHub release tags (never from third-party sync servers)
+      const cleanTargetMatch = String(targetVersion || "").trim().match(SEMVER_TAG_RE);
+      let resolvedTagVer = cleanTargetMatch ? cleanTargetMatch[1] : "";
+      if (!resolvedTagVer) {
+        const relRes = await fetchImpl(GITHUB_LATEST_RELEASE_API, {
+          cache: "no-store",
+          headers: { Accept: "application/vnd.github+json", "User-Agent": "agy-ultra-monitor" },
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!relRes.ok) {
+          throw new Error(`查询 GitHub 最新 Release 失败 (${relRes.status})`);
         }
+        const relData = await relRes.json();
+        const tagMatch = String(relData?.tag_name || "").trim().match(SEMVER_TAG_RE);
+        if (!tagMatch) {
+          throw new Error("GitHub 最新 Release 标签格式无效");
+        }
+        resolvedTagVer = tagMatch[1];
       }
-      if (!downloadedFrom) throw new Error(`下载更新失败: ${lastErr}`);
-      source = downloadedFrom;
+
+      const tagRef = `v${resolvedTagVer}`;
+      const tagBase = `${GITHUB_RAW_REPO}/${tagRef}`;
+      const verRes = await fetchImpl(`${tagBase}/version.json`, { cache: "no-store", signal: AbortSignal.timeout(10_000) });
+      if (!verRes.ok) {
+        throw new Error(`下载更新失败: ${tagBase}/version.json (${verRes.status})`);
+      }
+      const verText = await verRes.text();
+      let remoteVer = "";
+      try {
+        const parsed = JSON.parse(verText);
+        remoteVer = typeof parsed?.version === "string" ? parsed.version.trim().replace(/^v/i, "") : "";
+      } catch {
+        remoteVer = "";
+      }
+      if (!remoteVer || compareSemverLocal(remoteVer, resolvedTagVer) !== 0) {
+        throw new Error(`GitHub 标签 ${tagRef} 的 version.json 校验不匹配 (got ${remoteVer || "unknown"})`);
+      }
+      await writeFile(join(stageDir, "version.json"), verText, "utf8");
+
+      for (const file of RUNTIME_FILES) {
+        if (file === "version.json") continue;
+        const url = `${tagBase}/${file}`;
+        const res = await fetchImpl(url, { cache: "no-store", signal: AbortSignal.timeout(10_000) });
+        if (!res.ok) {
+          throw new Error(`下载更新失败: ${url} (${res.status})`);
+        }
+        await writeFile(join(stageDir, file), await res.text(), "utf8");
+      }
+      source = `github:${tagRef}`;
     }
 
     await verifyRuntimeFiles(stageDir, RUNTIME_FILES);

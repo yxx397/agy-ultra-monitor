@@ -767,40 +767,44 @@ test("runSelfUpgrade pulls git repo or falls back cleanly while preserving pairi
   }
 });
 
-test("compareSemver, readLocalVersion, and checkRemoteVersion detect outdated agent with server fallback", async () => {
+test("compareSemver, readLocalVersion, and checkRemoteVersion query GitHub releases and raw main only", async () => {
   assert.equal(compareSemver("1.3.0", "1.2.0"), 1);
   assert.equal(compareSemver("1.2.0", "v1.2.0"), 0);
   assert.equal(compareSemver("1.1.9", "1.2.0"), -1);
   assert.match(readLocalVersion(), /^\d+\.\d+\.\d+$/);
 
-  let calls = 0;
+  const urls = [];
   const fallbackRes = await checkRemoteVersion({
     currentVersion: "1.0.0",
-    serverOrigin: "https://dashboard.example.com",
     fetchImpl: async (url) => {
-      calls += 1;
-      if (String(url).includes("raw.githubusercontent.com")) {
+      const s = String(url);
+      urls.push(s);
+      if (s.includes("raw.githubusercontent.com")) {
         throw new Error("timeout");
       }
-      return { ok: true, json: async () => ({ version: "1.0.5" }) };
+      return { ok: true, json: async () => ({ tag_name: "v1.0.5" }) };
     },
   });
-  assert.equal(calls, 2);
-  assert.equal(fallbackRes.source, "server");
+  assert.equal(urls.length, 2);
+  assert.ok(urls.every((u) => u.includes("github.com") || u.includes("githubusercontent.com")));
+  assert.equal(fallbackRes.source, "github-release");
   assert.equal(fallbackRes.latest, "1.0.5");
   assert.equal(fallbackRes.updateAvailable, true);
 
-  // Stale GitHub CDN cache must not hide a newer version published on the server mirror
+  // Stale raw main CDN cache must not hide a newer GitHub Release tag
   const highestRes = await checkRemoteVersion({
     currentVersion: "1.2.1",
-    serverOrigin: "https://dashboard.example.com",
     fetchImpl: async (url) => ({
       ok: true,
-      json: async () => ({ version: String(url).includes("raw.githubusercontent.com") ? "1.2.1" : "1.2.3" }),
+      json: async () => (
+        String(url).includes("raw.githubusercontent.com")
+          ? { version: "1.2.1" }
+          : { tag_name: "v1.3.2" }
+      ),
     }),
   });
-  assert.equal(highestRes.source, "server");
-  assert.equal(highestRes.latest, "1.2.3");
+  assert.equal(highestRes.source, "github-release");
+  assert.equal(highestRes.latest, "1.3.2");
   assert.equal(highestRes.updateAvailable, true);
 });
 
@@ -1147,7 +1151,7 @@ test("runWithWatchdog bounds stalled probes and /api/local-status triggers wake 
   }
 });
 
-test("ingest latestAgentVersion triggers immediate auto-upgrade and bypasses stale GitHub CDN via mirror fallback", async () => {
+test("ingest latestAgentVersion triggers immediate auto-upgrade strictly from immutable GitHub tag URLs", async () => {
   // 1. collectSample sends agentVersion and invokes onRemoteVersion immediately when ingest returns latestAgentVersion
   let hintedFromIngest = null;
   let sentIngestBody = null;
@@ -1182,11 +1186,11 @@ test("ingest latestAgentVersion triggers immediate auto-upgrade and bypasses sta
         ok: true,
         status: 200,
         headers: { get: () => null },
-        json: async () => ({ accepted: true, serverTime: new Date().toISOString(), latestAgentVersion: "1.2.3" }),
+        json: async () => ({ accepted: true, serverTime: new Date().toISOString(), latestAgentVersion: "1.3.2" }),
       };
     },
   });
-  assert.equal(hintedFromIngest, "1.2.3");
+  assert.equal(hintedFromIngest, "1.3.2");
   assert.equal(sentIngestBody.agentVersion, "1.2.5");
 
   // 2. runAutoUpdateCheck uses hintedLatestVersion without calling checkVersionFn
@@ -1194,48 +1198,75 @@ test("ingest latestAgentVersion triggers immediate auto-upgrade and bypasses sta
   let upgradedTarget = "";
   let restarted = 0;
   const immediateRes = await runAutoUpdateCheck({
-    currentVersion: "1.2.2",
+    currentVersion: "1.3.1",
     installDir: "/tmp/agy-demo",
-    hintedLatestVersion: "1.2.3",
+    hintedLatestVersion: "1.3.2",
     state: {},
     checkVersionFn: async () => { checkCalled += 1; return { updateAvailable: false }; },
-    upgradeFn: async (_dir, opts) => { upgradedTarget = opts?.targetVersion || ""; return { ok: true, source: "server" }; },
+    upgradeFn: async (_dir, opts) => { upgradedTarget = opts?.targetVersion || ""; return { ok: true, source: "github:v1.3.2" }; },
     restartFn: async () => { restarted += 1; },
   });
   assert.equal(checkCalled, 0);
   assert.equal(immediateRes.action, "upgraded");
-  assert.equal(upgradedTarget, "1.2.3");
+  assert.equal(upgradedTarget, "1.3.2");
   assert.equal(restarted, 1);
 
-  // 3. runSelfUpgrade skips stale GitHub CDN version and downloads fresh bundle from mirror
-  const tmpDir = await mkdtemp(join(os.tmpdir(), "agy-mon-mirror-"));
+  // 3. runSelfUpgrade fetches ONLY from exact GitHub tag URL and NEVER downloads code from sync server
+  const tmpDir = await mkdtemp(join(os.tmpdir(), "agy-mon-tag-"));
+  const fetchedUrls = [];
   try {
     const up = await runSelfUpgrade(tmpDir, {
       server: "https://dashboard.example.com",
-      targetVersion: "1.2.3",
+      targetVersion: "1.3.2",
       skipHook: true,
       repoDir: "",
       execGit: async () => { throw new Error("skip git"); },
       fetchImpl: async (url) => {
         const s = String(url);
-        if (s.includes("raw.githubusercontent.com") && s.includes("version.json")) {
-          return { ok: true, text: async () => '{"version":"1.2.2"}' };
+        fetchedUrls.push(s);
+        if (!s.startsWith("https://raw.githubusercontent.com/yxx397/agy-ultra-monitor/v1.3.2/")) {
+          return { ok: false, status: 403, text: async () => "" };
         }
-        if (s.includes("dashboard.example.com/family-agent/version.json")) {
-          return { ok: true, text: async () => '{"version":"1.2.3"}' };
+        if (s.endsWith("/version.json")) {
+          return { ok: true, text: async () => '{"version":"1.3.2"}' };
         }
-        if (s.includes("dashboard.example.com/family-agent/dashboard.html")) {
-          return { ok: true, text: async () => "<!doctype html><html><body>1.2.3</body></html>" };
+        if (s.endsWith("/dashboard.html")) {
+          return { ok: true, text: async () => "<!doctype html><html><body>1.3.2</body></html>" };
         }
-        if (s.includes("dashboard.example.com/family-agent/")) {
+        return { ok: true, text: async () => "export const ok = true;\n" };
+      },
+    });
+    assert.equal(up.ok, true);
+    assert.equal(up.source, "github:v1.3.2");
+    assert.ok(fetchedUrls.length >= 6);
+    assert.ok(fetchedUrls.every((u) => u.startsWith("https://raw.githubusercontent.com/yxx397/agy-ultra-monitor/v1.3.2/")));
+    assert.ok(fetchedUrls.every((u) => !u.includes("dashboard.example.com")));
+    assert.equal(JSON.parse(await readFile(join(tmpDir, "version.json"), "utf8")).version, "1.3.2");
+
+    // 4. Without targetVersion, runSelfUpgrade resolves tag from GitHub Releases API then downloads exact tag
+    const noTargetUrls = [];
+    const upAutoTag = await runSelfUpgrade(tmpDir, {
+      server: "https://dashboard.example.com",
+      skipHook: true,
+      repoDir: "",
+      execGit: async () => { throw new Error("skip git"); },
+      fetchImpl: async (url) => {
+        const s = String(url);
+        noTargetUrls.push(s);
+        if (s.includes("api.github.com/repos/yxx397/agy-ultra-monitor/releases/latest")) {
+          return { ok: true, json: async () => ({ tag_name: "v1.3.3" }) };
+        }
+        if (s.startsWith("https://raw.githubusercontent.com/yxx397/agy-ultra-monitor/v1.3.3/")) {
+          if (s.endsWith("/version.json")) return { ok: true, text: async () => '{"version":"1.3.3"}' };
+          if (s.endsWith("/dashboard.html")) return { ok: true, text: async () => "<!doctype html><html></html>" };
           return { ok: true, text: async () => "export const ok = true;\n" };
         }
         return { ok: false, status: 404, text: async () => "" };
       },
     });
-    assert.equal(up.ok, true);
-    assert.equal(up.source, "server");
-    assert.equal(JSON.parse(await readFile(join(tmpDir, "version.json"), "utf8")).version, "1.2.3");
+    assert.equal(upAutoTag.ok, true);
+    assert.equal(upAutoTag.source, "github:v1.3.3");
+    assert.ok(noTargetUrls.every((u) => !u.includes("dashboard.example.com")));
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
