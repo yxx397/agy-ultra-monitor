@@ -454,17 +454,34 @@ export function defaultAgyStatePaths(homeDir = os.homedir()) {
   for (const h of homes) {
     roots.add(join(h, ".gemini", "antigravity-cli"));
     roots.add(join(h, ".gemini", "antigravity"));
+    roots.add(join(h, ".gemini", "antigravity-ide"));
+    roots.add(join(h, ".gemini", "antigravity-backup"));
+    roots.add(join(h, ".gemini", "antigravity-acp"));
+    roots.add(join(h, ".config", "antigravity"));
   }
   if (process.env.GEMINI_CLI_HOME) {
     roots.add(join(process.env.GEMINI_CLI_HOME, "antigravity-cli"));
   }
-  const conversationDirs = [];
-  const brainDirs = [];
-  const metaFiles = [];
+  const conversationDirsSet = new Set();
+  const brainDirsSet = new Set();
+  const metaFilesSet = new Set();
   for (const root of roots) {
-    conversationDirs.push(join(root, "conversations"));
-    brainDirs.push(join(root, "brain"));
-    metaFiles.push(join(root, "cli.log"), join(root, "history.jsonl"));
+    conversationDirsSet.add(join(root, "conversations"));
+    brainDirsSet.add(join(root, "brain"));
+    metaFilesSet.add(join(root, "cli.log"));
+    metaFilesSet.add(join(root, "history.jsonl"));
+  }
+  if (process.env.ANTIGRAVITY_DATA_DIR) {
+    for (const rawEntry of process.env.ANTIGRAVITY_DATA_DIR.split(",")) {
+      const entry = rawEntry.trim();
+      if (!entry) continue;
+      if (basename(entry) === "conversations") {
+        conversationDirsSet.add(entry);
+      } else {
+        conversationDirsSet.add(join(entry, "conversations"));
+        brainDirsSet.add(join(entry, "brain"));
+      }
+    }
   }
   const orcaSessionRoots = new Set();
   for (const h of homes) {
@@ -474,7 +491,12 @@ export function defaultAgyStatePaths(homeDir = os.homedir()) {
   }
   if (process.env.APPDATA) orcaSessionRoots.add(join(process.env.APPDATA, "orca", "agy-sessions"));
   if (process.env.LOCALAPPDATA) orcaSessionRoots.add(join(process.env.LOCALAPPDATA, "orca", "agy-sessions"));
-  return { conversationDirs, brainDirs, orcaSessionRoots: [...orcaSessionRoots], metaFiles };
+  return {
+    conversationDirs: [...conversationDirsSet],
+    brainDirs: [...brainDirsSet],
+    orcaSessionRoots: [...orcaSessionRoots],
+    metaFiles: [...metaFilesSet],
+  };
 }
 
 const BEIJING_DATE_FMT = new Intl.DateTimeFormat("en-CA", {
@@ -538,6 +560,8 @@ export async function probeAgyCliActivity(paths = defaultAgyStatePaths(), prevSi
       const entries = await readdir(dir, { withFileTypes: true });
       for (const entry of entries) {
         if (!entry.isFile()) continue;
+        // Skip SQLite auxiliary WAL/SHM/journal sidecar files so a single .db session is not triple-counted
+        if (/\.(?:db-wal|db-shm|db-journal|sqlite-wal|sqlite-shm)$/i.test(entry.name)) continue;
         const fullPath = join(dir, entry.name);
         try {
           const info = await stat(fullPath);
@@ -604,8 +628,513 @@ export async function probeAgyCliActivity(paths = defaultAgyStatePaths(), prevSi
   };
 }
 
-// Extracts ONLY numeric token counters (input_tokens, output_tokens, cache_read_tokens) & timestamps
-// from local agy/Orca/IDE transcript.jsonl files; never extracts, stores, or uploads message text.
+// Zero-dependency read-only Protobuf + SQLite parser for Antigravity IDE/CLI conversation `.db` files
+// (gen_metadata / steps / trajectory_metadata_blob). Extracts ONLY numeric token counters & timestamps.
+let sqliteModulePromise = null;
+
+async function loadNodeSqlite() {
+  if (!sqliteModulePromise) {
+    sqliteModulePromise = import("node:sqlite").catch(() => null);
+  }
+  return sqliteModulePromise;
+}
+
+function readProtoVarint(buf, startPos) {
+  let value = 0n;
+  let shift = 0n;
+  let pos = startPos;
+  while (pos < buf.length && shift <= 63n) {
+    const byte = buf[pos++];
+    const payload = BigInt(byte & 0x7f);
+    if (shift === 63n && payload > 1n) return null;
+    value |= payload << shift;
+    if ((byte & 0x80) === 0) {
+      return { value, nextPos: pos };
+    }
+    shift += 7n;
+  }
+  return null;
+}
+
+function decodeProtoFields(buf) {
+  if (!buf || buf.length === 0) return [];
+  const fields = [];
+  let pos = 0;
+  while (pos < buf.length) {
+    const tagRes = readProtoVarint(buf, pos);
+    if (!tagRes) return null;
+    pos = tagRes.nextPos;
+    const number = Number(tagRes.value >> 3n);
+    if (!Number.isSafeInteger(number) || number <= 0) return null;
+    const wire = Number(tagRes.value & 7n);
+    if (wire === 0) {
+      const valRes = readProtoVarint(buf, pos);
+      if (!valRes) return null;
+      pos = valRes.nextPos;
+      fields.push({ number, wire, value: valRes.value });
+    } else if (wire === 1) {
+      if (pos + 8 > buf.length) return null;
+      pos += 8;
+      fields.push({ number, wire, value: null });
+    } else if (wire === 2) {
+      const lenRes = readProtoVarint(buf, pos);
+      if (!lenRes) return null;
+      const len = Number(lenRes.value);
+      pos = lenRes.nextPos;
+      if (!Number.isSafeInteger(len) || len < 0 || pos + len > buf.length) return null;
+      fields.push({ number, wire, value: buf.subarray(pos, pos + len) });
+      pos += len;
+    } else if (wire === 5) {
+      if (pos + 4 > buf.length) return null;
+      pos += 4;
+      fields.push({ number, wire, value: null });
+    } else {
+      return null;
+    }
+  }
+  return fields;
+}
+
+function protoSafeInt(bigintVal) {
+  if (typeof bigintVal !== "bigint" || bigintVal <= 0n) return 0;
+  if (bigintVal > BigInt(Number.MAX_SAFE_INTEGER)) return Number.MAX_SAFE_INTEGER;
+  return Number(bigintVal);
+}
+
+function protoFieldVarint(fields, number) {
+  for (let i = fields.length - 1; i >= 0; i -= 1) {
+    if (fields[i].number === number && fields[i].wire === 0) return fields[i].value;
+  }
+  return null;
+}
+
+function protoFieldBytes(fields, number) {
+  for (let i = 0; i < fields.length; i += 1) {
+    if (fields[i].number === number && fields[i].wire === 2) return fields[i].value;
+  }
+  return null;
+}
+
+function protoFieldBytesAll(fields, number) {
+  const out = [];
+  for (let i = 0; i < fields.length; i += 1) {
+    if (fields[i].number === number && fields[i].wire === 2) out.push(fields[i].value);
+  }
+  return out;
+}
+
+function protoFieldText(fields, number) {
+  for (let i = fields.length - 1; i >= 0; i -= 1) {
+    if (fields[i].number === number && fields[i].wire === 2) {
+      const text = Buffer.from(fields[i].value).toString("utf8").trim();
+      if (text) return text;
+    }
+  }
+  return null;
+}
+
+function parseProtoTimestampMs(blob) {
+  const fields = decodeProtoFields(blob);
+  if (!fields) return null;
+  const seconds = protoSafeInt(protoFieldVarint(fields, 1));
+  if (seconds <= 0) return null;
+  const nanos = Math.min(999_999_999, protoSafeInt(protoFieldVarint(fields, 2)));
+  const ms = seconds * 1000 + Math.floor(nanos / 1_000_000);
+  // Sanity-check timestamp between 2000-01-01 and 2100-01-01
+  if (!Number.isFinite(ms) || ms < 946_684_800_000 || ms > 4_102_444_800_000) return null;
+  return ms;
+}
+
+function parseProtoModelUsage(blob) {
+  const fields = decodeProtoFields(blob);
+  if (!fields) return null;
+  const modelId = protoSafeInt(protoFieldVarint(fields, 1));
+  const inputTokens = protoSafeInt(protoFieldVarint(fields, 2));
+  const totalOutputTokens = protoSafeInt(protoFieldVarint(fields, 3));
+  const cacheCreationTokens = protoSafeInt(protoFieldVarint(fields, 4));
+  const cacheReadTokens = protoSafeInt(protoFieldVarint(fields, 5));
+  const reasoningTokens = protoSafeInt(protoFieldVarint(fields, 9));
+  const visibleOutputTokens = protoSafeInt(protoFieldVarint(fields, 10));
+  const messageId = protoFieldText(fields, 7);
+  const responseId = protoFieldText(fields, 11);
+  const providerAssignedMessageId = protoFieldText(fields, 12);
+  const identityKeys = [];
+  if (responseId) identityKeys.push(`response:${responseId}`);
+  if (providerAssignedMessageId) identityKeys.push(`provider:${providerAssignedMessageId}`);
+  if (messageId) identityKeys.push(`message:${messageId}`);
+  const tokenBearing =
+    inputTokens > 0
+    || totalOutputTokens > 0
+    || cacheCreationTokens > 0
+    || cacheReadTokens > 0
+    || reasoningTokens > 0
+    || visibleOutputTokens > 0;
+  return {
+    modelId,
+    inputTokens,
+    totalOutputTokens,
+    cacheCreationTokens,
+    cacheReadTokens,
+    reasoningTokens,
+    visibleOutputTokens,
+    identityKeys,
+    tokenBearing,
+  };
+}
+
+function dropPrimaryUsageMirror(primary, retries) {
+  if (!primary || !retries.length) return retries;
+  const idx = retries.findIndex((r) => (
+    r.modelId === primary.modelId
+    && r.inputTokens === primary.inputTokens
+    && r.totalOutputTokens === primary.totalOutputTokens
+    && r.cacheCreationTokens === primary.cacheCreationTokens
+    && r.cacheReadTokens === primary.cacheReadTokens
+    && r.reasoningTokens === primary.reasoningTokens
+    && r.visibleOutputTokens === primary.visibleOutputTokens
+    && r.identityKeys.every((id) => primary.identityKeys.includes(id))
+  ));
+  if (idx !== -1) retries.splice(idx, 1);
+  return retries;
+}
+
+function parseProtoRetryUsages(fields, fieldNumber) {
+  const out = [];
+  for (const blob of protoFieldBytesAll(fields, fieldNumber)) {
+    const retryFields = decodeProtoFields(blob);
+    if (!retryFields) continue;
+    const usageBlob = protoFieldBytes(retryFields, 2);
+    if (!usageBlob) continue;
+    const usage = parseProtoModelUsage(usageBlob);
+    if (usage) out.push(usage);
+  }
+  return out;
+}
+
+function parseProtoStepIndices(rootFields) {
+  const out = [];
+  for (const field of rootFields) {
+    if (field.number !== 2) continue;
+    if (field.wire === 0) {
+      out.push(protoSafeInt(field.value));
+    } else if (field.wire === 2) {
+      let pos = 0;
+      const packed = field.value;
+      while (pos < packed.length) {
+        const res = readProtoVarint(packed, pos);
+        if (!res) break;
+        out.push(protoSafeInt(res.value));
+        pos = res.nextPos;
+      }
+    }
+  }
+  return out;
+}
+
+function parseProtoGeneratorMetadata(blob) {
+  const root = decodeProtoFields(blob);
+  if (!root) return null;
+  const chatModelBlob = protoFieldBytes(root, 1);
+  if (!chatModelBlob) return null;
+  const chatModel = decodeProtoFields(chatModelBlob);
+  if (!chatModel) return null;
+  const usageBlob = protoFieldBytes(chatModel, 4);
+  const usage = usageBlob ? parseProtoModelUsage(usageBlob) : null;
+  const retryUsages = dropPrimaryUsageMirror(usage, parseProtoRetryUsages(chatModel, 17));
+  let timestampMs = null;
+  const genInfoBlob = protoFieldBytes(chatModel, 9);
+  if (genInfoBlob) {
+    const genInfo = decodeProtoFields(genInfoBlob);
+    const tsBlob = genInfo ? protoFieldBytes(genInfo, 4) : null;
+    if (tsBlob) timestampMs = parseProtoTimestampMs(tsBlob);
+  }
+  return {
+    usage,
+    retryUsages,
+    timestampMs,
+    stepIndices: parseProtoStepIndices(root),
+  };
+}
+
+function parseProtoStepMetadata(blob) {
+  const fields = decodeProtoFields(blob);
+  if (!fields) return null;
+  const usageBlob = protoFieldBytes(fields, 9);
+  const usage = usageBlob ? parseProtoModelUsage(usageBlob) : null;
+  const retryUsages = dropPrimaryUsageMirror(usage, parseProtoRetryUsages(fields, 28));
+  const tsBlob = protoFieldBytes(fields, 8) || protoFieldBytes(fields, 1);
+  const timestampMs = tsBlob ? parseProtoTimestampMs(tsBlob) : null;
+  return { usage, retryUsages, timestampMs };
+}
+
+function parseProtoTrajectoryTimestampMs(blob) {
+  const fields = decodeProtoFields(blob);
+  if (!fields) return null;
+  const tsBlob = protoFieldBytes(fields, 2);
+  return tsBlob ? parseProtoTimestampMs(tsBlob) : null;
+}
+
+function deduplicateAntigravityUsageEvents(events) {
+  const slots = [];
+  const identityIndex = new Map();
+
+  const mergeInto = (target, dup) => {
+    target.inputTokens = Math.max(target.inputTokens, dup.inputTokens);
+    target.outputTokens = Math.max(target.outputTokens, dup.outputTokens);
+    target.cacheCreationTokens = Math.max(target.cacheCreationTokens, dup.cacheCreationTokens);
+    target.cacheReadTokens = Math.max(target.cacheReadTokens, dup.cacheReadTokens);
+    target.reasoningTokens = Math.max(target.reasoningTokens, dup.reasoningTokens);
+    target.totalOutputTokens = Math.max(
+      target.totalOutputTokens,
+      dup.totalOutputTokens,
+      target.outputTokens + target.reasoningTokens,
+    );
+    if (
+      dup.timestampRank > target.timestampRank
+      || (dup.timestampRank === target.timestampRank && dup.timestampMs < target.timestampMs)
+    ) {
+      target.timestampMs = dup.timestampMs;
+      target.timestampRank = dup.timestampRank;
+    }
+    for (const id of dup.identities) {
+      if (!target.identities.includes(id)) target.identities.push(id);
+    }
+  };
+
+  for (const event of events) {
+    const matched = new Set();
+    for (const id of event.identities) {
+      const idx = identityIndex.get(id);
+      if (idx !== undefined) matched.add(idx);
+    }
+    if (matched.size === 0) {
+      const targetIdx = slots.length;
+      for (const id of event.identities) identityIndex.set(id, targetIdx);
+      slots.push(event);
+      continue;
+    }
+    const sorted = [...matched].sort((a, b) => a - b);
+    const targetIdx = sorted[0];
+    const target = slots[targetIdx];
+    for (let i = 1; i < sorted.length; i += 1) {
+      const dupIdx = sorted[i];
+      const dup = slots[dupIdx];
+      if (dup) {
+        mergeInto(target, dup);
+        slots[dupIdx] = null;
+      }
+    }
+    mergeInto(target, event);
+    for (const id of target.identities) identityIndex.set(id, targetIdx);
+  }
+  return slots.filter(Boolean);
+}
+
+async function readAntigravityDbRowsViaCli(dbPath) {
+  const runHexQuery = async (sqlText) => {
+    try {
+      const { stdout } = await execFileBounded(
+        "sqlite3",
+        ["-readonly", "-separator", "|", dbPath, sqlText],
+        { timeout: 2500 },
+      );
+      return stdout.split(/\r?\n/).filter(Boolean);
+    } catch {
+      return null;
+    }
+  };
+  const tableLines = await runHexQuery("SELECT name FROM sqlite_master WHERE type='table'");
+  if (!tableLines) return null;
+  const tables = new Set(tableLines.map((l) => l.trim()));
+  if (!tables.has("gen_metadata")) return null;
+
+  const parsePairRows = (lines) => {
+    const out = [];
+    for (const line of lines || []) {
+      const sep = line.indexOf("|");
+      if (sep === -1) continue;
+      const idx = Number.parseInt(line.slice(0, sep), 10);
+      const hex = line.slice(sep + 1).trim();
+      if (!Number.isFinite(idx) || !hex) continue;
+      out.push({ idx, blob: Buffer.from(hex, "hex") });
+    }
+    return out;
+  };
+
+  const genLines = await runHexQuery("SELECT idx, hex(data) FROM gen_metadata ORDER BY idx ASC");
+  if (!genLines) return null;
+  const stepLines = tables.has("steps")
+    ? await runHexQuery("SELECT idx, hex(metadata) FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC")
+    : [];
+  const trajLines = tables.has("trajectory_metadata_blob")
+    ? await runHexQuery("SELECT hex(data) FROM trajectory_metadata_blob ORDER BY rowid ASC")
+    : [];
+
+  return {
+    genRows: parsePairRows(genLines),
+    stepRows: parsePairRows(stepLines),
+    trajBlobs: (trajLines || []).map((h) => h.trim()).filter(Boolean).map((h) => Buffer.from(h, "hex")),
+  };
+}
+
+function readAntigravityDbRowsViaNative(dbPath, DatabaseSync) {
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 500 });
+    const pageRow = db.prepare("PRAGMA page_count").get();
+    const pageCount = Number(pageRow?.page_count ?? Object.values(pageRow || {})[0] ?? 0);
+    if (!Number.isFinite(pageCount) || pageCount <= 0) return null;
+
+    const tables = new Set(
+      db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => String(r.name)),
+    );
+    if (!tables.has("gen_metadata")) return null;
+
+    const toBuf = (val) => (val instanceof Uint8Array ? Buffer.from(val.buffer, val.byteOffset, val.byteLength) : null);
+    const genRows = db.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx ASC").all()
+      .map((r) => ({ idx: Number(r.idx), blob: toBuf(r.data) }))
+      .filter((r) => Number.isFinite(r.idx) && r.blob);
+    const stepRows = tables.has("steps")
+      ? db.prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC").all()
+          .map((r) => ({ idx: Number(r.idx), blob: toBuf(r.metadata) }))
+          .filter((r) => Number.isFinite(r.idx) && r.blob)
+      : [];
+    const trajBlobs = tables.has("trajectory_metadata_blob")
+      ? db.prepare("SELECT data FROM trajectory_metadata_blob ORDER BY rowid ASC").all()
+          .map((r) => toBuf(r.data))
+          .filter(Boolean)
+      : [];
+    return { genRows, stepRows, trajBlobs };
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
+export async function parseAntigravitySqliteDb(dbPath, { sessionId = null, cutoffKey = "", sqliteMod = undefined } = {}) {
+  const mod = sqliteMod !== undefined ? sqliteMod : await loadNodeSqlite();
+  const rows = mod?.DatabaseSync
+    ? readAntigravityDbRowsViaNative(dbPath, mod.DatabaseSync)
+    : await readAntigravityDbRowsViaCli(dbPath);
+  if (!rows) return null;
+
+  const sid = sessionId || basename(dbPath, ".db") || "unknown";
+  let trajectoryTimestampMs = null;
+  for (const blob of rows.trajBlobs) {
+    const candidate = parseProtoTrajectoryTimestampMs(blob);
+    if (candidate !== null) {
+      trajectoryTimestampMs = candidate;
+      break;
+    }
+  }
+
+  const parsedSteps = [];
+  for (const row of rows.stepRows) {
+    const meta = parseProtoStepMetadata(row.blob);
+    if (meta) parsedSteps.push({ idx: row.idx, meta });
+  }
+  const parsedGens = [];
+  for (const row of rows.genRows) {
+    const meta = parseProtoGeneratorMetadata(row.blob);
+    if (meta) parsedGens.push({ idx: row.idx, meta });
+  }
+
+  const genIdentities = (idx, stepIndices) => (
+    stepIndices.length > 0
+      ? stepIndices.map((sIdx) => `step:${sid}:${sIdx}`)
+      : [`gen:${sid}:${idx}`]
+  );
+
+  // Build earliest timestamp lookup per identity (matches ccusage Antigravity parser)
+  const identityTimestamps = new Map();
+  const recordIdentityTs = (id, tsMs, rank) => {
+    const prev = identityTimestamps.get(id);
+    if (!prev || rank > prev.rank || (rank === prev.rank && tsMs < prev.tsMs)) {
+      identityTimestamps.set(id, { tsMs, rank });
+    }
+  };
+  for (const { idx, meta } of parsedSteps) {
+    if (meta.timestampMs === null) continue;
+    recordIdentityTs(`step:${sid}:${idx}`, meta.timestampMs, 3);
+    for (const u of [meta.usage, ...meta.retryUsages].filter(Boolean)) {
+      for (const id of u.identityKeys) recordIdentityTs(id, meta.timestampMs, 3);
+    }
+  }
+  for (const { idx, meta } of parsedGens) {
+    if (meta.timestampMs === null) continue;
+    for (const id of genIdentities(idx, meta.stepIndices)) recordIdentityTs(id, meta.timestampMs, 3);
+    for (const u of [meta.usage, ...meta.retryUsages].filter(Boolean)) {
+      for (const id of u.identityKeys) recordIdentityTs(id, meta.timestampMs, 3);
+    }
+  }
+
+  const events = [];
+  const pushUsage = (usage, tsMs, fallbackIds) => {
+    if (!usage || !usage.tokenBearing) return;
+    const identities = usage.identityKeys.length > 0 ? [...usage.identityKeys] : [...fallbackIds];
+    let resolvedTs = tsMs !== null ? { tsMs, rank: 3 } : null;
+    if (!resolvedTs) {
+      for (const id of [...identities, ...fallbackIds]) {
+        const hit = identityTimestamps.get(id);
+        if (hit) {
+          resolvedTs = hit;
+          break;
+        }
+      }
+    }
+    if (!resolvedTs && trajectoryTimestampMs !== null) {
+      resolvedTs = { tsMs: trajectoryTimestampMs, rank: 1 };
+    }
+    if (!resolvedTs) return;
+
+    for (const id of identities) recordIdentityTs(id, resolvedTs.tsMs, resolvedTs.rank);
+
+    const totalOutputTokens = Math.max(usage.totalOutputTokens, usage.visibleOutputTokens + usage.reasoningTokens);
+    const outputTokens = Math.max(usage.visibleOutputTokens, Math.max(0, totalOutputTokens - usage.reasoningTokens));
+    const reasoningTokens = Math.max(usage.reasoningTokens, Math.max(0, totalOutputTokens - outputTokens));
+    events.push({
+      timestampMs: resolvedTs.tsMs,
+      timestampRank: resolvedTs.rank,
+      inputTokens: usage.inputTokens,
+      outputTokens,
+      cacheCreationTokens: usage.cacheCreationTokens,
+      cacheReadTokens: usage.cacheReadTokens,
+      reasoningTokens,
+      totalOutputTokens,
+      identities,
+    });
+  };
+
+  for (const { idx, meta } of parsedSteps) {
+    pushUsage(meta.usage, meta.timestampMs, [`step:${sid}:${idx}`]);
+    for (const retry of meta.retryUsages) pushUsage(retry, meta.timestampMs, []);
+  }
+  for (const { idx, meta } of parsedGens) {
+    pushUsage(meta.usage, meta.timestampMs, genIdentities(idx, meta.stepIndices));
+    for (const retry of meta.retryUsages) pushUsage(retry, meta.timestampMs, []);
+  }
+
+  const deduped = deduplicateAntigravityUsageEvents(events);
+  const daily = {};
+  for (const ev of deduped) {
+    const dayKey = formatBeijingDateKey(new Date(ev.timestampMs));
+    if (cutoffKey && dayKey < cutoffKey) continue;
+    const fresh = ev.inputTokens + ev.cacheCreationTokens + ev.totalOutputTokens;
+    const cacheRead = ev.cacheReadTokens;
+    const total = fresh + cacheRead;
+    if (total <= 0) continue;
+    const bucket = daily[dayKey] || { totalTokens: 0, freshTokens: 0, cacheReadTokens: 0 };
+    bucket.totalTokens += total;
+    bucket.freshTokens += fresh;
+    bucket.cacheReadTokens += cacheRead;
+    daily[dayKey] = bucket;
+  }
+  return daily;
+}
+
+// Extracts ONLY numeric token counters (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens)
+// & timestamps from local agy/Orca/IDE transcript.jsonl and Antigravity SQLite `.db` files; never extracts, stores, or uploads message text.
 export async function probeAgyTranscriptTokens(
   paths = defaultAgyStatePaths(),
   cache = new Map(),
@@ -613,10 +1142,12 @@ export async function probeAgyTranscriptTokens(
 ) {
   const orcaBrainDirs = await expandOrcaSubdirs(paths.orcaSessionRoots, "brain");
   const allBrainDirs = [...(paths.brainDirs || []), ...orcaBrainDirs];
+  const orcaConvDirs = await expandOrcaSubdirs(paths.orcaSessionRoots, "conversations");
+  const allConvDirs = [...(paths.conversationDirs || []), ...orcaConvDirs];
   const cutoffMs = now.getTime() - 35 * 86_400_000;
   const cutoffKey = formatBeijingDateKey(new Date(now.getTime() - 34 * 86_400_000));
 
-  // Deduplicate by conversation directory ID in case mirrored dirs exist
+  // Deduplicate transcript.jsonl by conversation directory ID in case mirrored dirs exist
   const filesByConvId = new Map();
   for (const brainDir of allBrainDirs) {
     try {
@@ -640,6 +1171,43 @@ export async function probeAgyTranscriptTokens(
     }
   }
 
+  // Discover Antigravity IDE / CLI / Orca SQLite conversation `.db` files (include WAL mtime/size for live freshness)
+  const dbFilesByConvId = new Map();
+  for (const convDir of allConvDirs) {
+    try {
+      const entries = await readdir(convDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith(".db")) continue;
+        const dbPath = join(convDir, entry.name);
+        try {
+          const info = await stat(dbPath);
+          if (!info.isFile() || info.size === 0) continue;
+          let effectiveMtime = info.mtimeMs;
+          let effectiveSize = info.size;
+          try {
+            const walInfo = await stat(`${dbPath}-wal`);
+            if (walInfo.isFile()) {
+              effectiveMtime = Math.max(effectiveMtime, walInfo.mtimeMs);
+              effectiveSize += walInfo.size;
+            }
+          } catch {
+            // No active WAL file
+          }
+          if (effectiveMtime < cutoffMs) continue;
+          const convId = entry.name.slice(0, -3);
+          const prev = dbFilesByConvId.get(convId);
+          if (!prev || effectiveMtime > prev.mtimeMs) {
+            dbFilesByConvId.set(convId, { path: dbPath, mtimeMs: effectiveMtime, size: effectiveSize });
+          }
+        } catch {
+          // Ignore transient db files
+        }
+      }
+    } catch {
+      // Conversation directory may not exist
+    }
+  }
+
   const cloneDaily = (src) => {
     const out = {};
     for (const [k, v] of Object.entries(src || {})) {
@@ -649,9 +1217,29 @@ export async function probeAgyTranscriptTokens(
   };
 
   const nextCache = new Map();
-  const daily = {};
+  // Merge transcript.jsonl and .db per conversation ID so sessions having both (CLI / Orca) are never double-counted
+  const perConvDaily = new Map();
+  const mergeConvDaily = (convId, srcDaily) => {
+    if (!srcDaily) return;
+    let target = perConvDaily.get(convId);
+    if (!target) {
+      target = {};
+      perConvDaily.set(convId, target);
+    }
+    for (const [dayKey, entry] of Object.entries(srcDaily)) {
+      if (dayKey < cutoffKey || entry.totalTokens <= 0) continue;
+      const existing = target[dayKey];
+      if (!existing || entry.totalTokens > existing.totalTokens) {
+        target[dayKey] = {
+          totalTokens: entry.totalTokens,
+          freshTokens: entry.freshTokens,
+          cacheReadTokens: entry.cacheReadTokens,
+        };
+      }
+    }
+  };
 
-  for (const fileInfo of filesByConvId.values()) {
+  for (const [convId, fileInfo] of filesByConvId.entries()) {
     const cached = cache instanceof Map ? cache.get(fileInfo.path) : null;
     let fileDaily = null;
     let consumedOffset = 0;
@@ -745,8 +1333,26 @@ export async function probeAgyTranscriptTokens(
       }
     }
     nextCache.set(fileInfo.path, { mtimeMs: fileInfo.mtimeMs, size: fileInfo.size, offset: consumedOffset, daily: fileDaily });
+    mergeConvDaily(convId, fileDaily);
+  }
 
-    for (const [dayKey, entry] of Object.entries(fileDaily)) {
+  const sqliteMod = dbFilesByConvId.size > 0 ? await loadNodeSqlite() : null;
+  for (const [convId, dbInfo] of dbFilesByConvId.entries()) {
+    const cacheKey = `db:${dbInfo.path}`;
+    const cached = cache instanceof Map ? cache.get(cacheKey) : null;
+    let dbDaily = null;
+    if (cached && cached.mtimeMs === dbInfo.mtimeMs && cached.size === dbInfo.size) {
+      dbDaily = cached.daily;
+    } else {
+      dbDaily = (await parseAntigravitySqliteDb(dbInfo.path, { sessionId: convId, cutoffKey, sqliteMod })) || {};
+    }
+    nextCache.set(cacheKey, { mtimeMs: dbInfo.mtimeMs, size: dbInfo.size, daily: dbDaily });
+    mergeConvDaily(convId, dbDaily);
+  }
+
+  const daily = {};
+  for (const convDays of perConvDaily.values()) {
+    for (const [dayKey, entry] of Object.entries(convDays)) {
       if (dayKey < cutoffKey) continue;
       const dst = daily[dayKey] || { totalTokens: 0, freshTokens: 0, cacheReadTokens: 0 };
       dst.totalTokens += entry.totalTokens;
@@ -765,12 +1371,13 @@ export async function probeAgyTranscriptTokens(
     cacheReadTokens += entry.cacheReadTokens;
   }
 
+  const uniqueConvIds = new Set([...filesByConvId.keys(), ...dbFilesByConvId.keys()]);
   return {
     daily,
     totalTokens,
     freshTokens,
     cacheReadTokens,
-    fileCount: filesByConvId.size,
+    fileCount: uniqueConvIds.size,
     nextCache,
   };
 }

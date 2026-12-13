@@ -7,10 +7,12 @@ import { test } from "node:test";
 import {
   buildAgyUsageExecSpec,
   computePoolDelta,
+  defaultAgyStatePaths,
   normalizeAgyUsagePayload,
   normalizeQuotaResponse,
   parseAgyCliLine,
   parseAgyUsageStdout,
+  parseAntigravitySqliteDb,
   parseListeningPorts,
   parseMacSystemProxy,
   parseProcessLine,
@@ -1315,6 +1317,140 @@ test("v1.2.4 audit fixes: quota sanitization, remainingPct=1, incremental transc
     const restartFnBody = installSrc.slice(restartIdx, restartIdx + 1800);
     assert.doesNotMatch(restartFnBody, /["']bootout["']/);
     assert.match(restartFnBody, /["']kickstart["']/);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("parseAntigravitySqliteDb and probeAgyTranscriptTokens decode IDE .db protobuf usage without double-counting", async () => {
+  const sqliteMod = await import("node:sqlite").catch(() => null);
+  if (!sqliteMod?.DatabaseSync) return;
+
+  const encodeVarint = (n) => {
+    let v = BigInt(n);
+    const bytes = [];
+    do {
+      let b = Number(v & 0x7fn);
+      v >>= 7n;
+      if (v > 0n) b |= 0x80;
+      bytes.push(b);
+    } while (v > 0n);
+    return Buffer.from(bytes);
+  };
+  const fieldVarint = (num, val) => Buffer.concat([encodeVarint((num << 3) | 0), encodeVarint(val)]);
+  const fieldBytes = (num, buf) => Buffer.concat([encodeVarint((num << 3) | 2), encodeVarint(buf.length), buf]);
+  const fieldStr = (num, str) => fieldBytes(num, Buffer.from(str, "utf8"));
+  const encodeTs = (sec) => fieldVarint(1, sec);
+  const encodeUsage = ({ input = 0, totalOut = 0, cacheWrite = 0, cacheRead = 0, reasoning = 0, visibleOut = 0, responseId = "" }) => Buffer.concat([
+    ...(input ? [fieldVarint(2, input)] : []),
+    ...(totalOut ? [fieldVarint(3, totalOut)] : []),
+    ...(cacheWrite ? [fieldVarint(4, cacheWrite)] : []),
+    ...(cacheRead ? [fieldVarint(5, cacheRead)] : []),
+    ...(reasoning ? [fieldVarint(9, reasoning)] : []),
+    ...(visibleOut ? [fieldVarint(10, visibleOut)] : []),
+    ...(responseId ? [fieldStr(11, responseId)] : []),
+  ]);
+
+  const tmpDir = await mkdtemp(join(os.tmpdir(), "agy-mon-sqlite-"));
+  try {
+    const { mkdir } = await import("node:fs/promises");
+    const convDir = join(tmpDir, "conversations");
+    const brainDir = join(tmpDir, "brain");
+    await mkdir(convDir, { recursive: true });
+    await mkdir(brainDir, { recursive: true });
+
+    const tsSec = Math.floor(Date.parse("2026-12-13T01:30:00Z") / 1000); // Beijing 2026-12-13 09:30
+    const primaryUsage = encodeUsage({
+      input: 10_000,
+      cacheWrite: 2_000,
+      cacheRead: 50_000,
+      visibleOut: 400,
+      reasoning: 600,
+      responseId: "resp_ide_1",
+    });
+    // Distinct retry attempt must be counted; mirror of primary must be dropped
+    const distinctRetry = fieldBytes(2, encodeUsage({ input: 1_000, totalOut: 100, responseId: "resp_retry_2" }));
+    const mirrorRetry = fieldBytes(2, primaryUsage);
+    const genInfo = fieldBytes(4, encodeTs(tsSec));
+    const chatModel = Buffer.concat([
+      fieldBytes(4, primaryUsage),
+      fieldBytes(9, genInfo),
+      fieldBytes(17, mirrorRetry),
+      fieldBytes(17, distinctRetry),
+    ]);
+    const genBlob = Buffer.concat([fieldBytes(1, chatModel), fieldVarint(2, 0)]);
+    // Duplicate step row with the same responseId must deduplicate against gen_metadata
+    const stepBlob = Buffer.concat([
+      fieldBytes(8, encodeTs(tsSec)),
+      fieldBytes(9, primaryUsage),
+    ]);
+
+    const ideDbPath = join(convDir, "ide-only-session.db");
+    const db = new sqliteMod.DatabaseSync(ideDbPath);
+    db.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);");
+    db.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)").run(0, genBlob);
+    db.prepare("INSERT INTO steps (idx, metadata) VALUES (?, ?)").run(0, stepBlob);
+    db.close();
+    // Sidecar WAL/SHM files must not be counted as extra sessions in probeAgyCliActivity
+    await writeFile(`${ideDbPath}-wal`, Buffer.alloc(64));
+    await writeFile(`${ideDbPath}-shm`, Buffer.alloc(64));
+
+    // Second session has BOTH .db and transcript.jsonl: must NOT double-count
+    const sharedDbPath = join(convDir, "shared-cli-session.db");
+    const db2 = new sqliteMod.DatabaseSync(sharedDbPath);
+    db2.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);");
+    db2.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)").run(
+      0,
+      fieldBytes(1, Buffer.concat([
+        fieldBytes(4, encodeUsage({ input: 5_000, totalOut: 500, cacheRead: 10_000, responseId: "resp_shared" })),
+        fieldBytes(9, genInfo),
+      ])),
+    );
+    db2.close();
+    const sharedLogDir = join(brainDir, "shared-cli-session", ".system_generated", "logs");
+    await mkdir(sharedLogDir, { recursive: true });
+    await writeFile(
+      join(sharedLogDir, "transcript.jsonl"),
+      `${JSON.stringify({ created_at: "2026-12-13T01:30:00Z", input_tokens: 5_000, output_tokens: 500, cache_read_tokens: 10_000 })}\n`,
+      "utf8",
+    );
+
+    const parsedIde = await parseAntigravitySqliteDb(ideDbPath, { cutoffKey: "2026-11-10" });
+    // Primary: fresh = 10000 + 2000 + (400+600) = 13000, cacheRead = 50000, total = 63000
+    // Distinct retry: fresh = 1000 + 100 = 1100, cacheRead = 0, total = 1100
+    assert.deepEqual(parsedIde["2026-12-13"], {
+      totalTokens: 64_100,
+      freshTokens: 14_100,
+      cacheReadTokens: 50_000,
+    });
+
+    const paths = { conversationDirs: [convDir], brainDirs: [brainDir], orcaSessionRoots: [], metaFiles: [] };
+    const now = new Date("2026-12-13T02:00:00Z");
+    const combined = await probeAgyTranscriptTokens(paths, new Map(), now);
+    // 64100 (IDE-only .db) + 15500 (shared session deduped, not 31000) = 79600
+    assert.equal(combined.totalTokens, 79_600);
+    assert.equal(combined.freshTokens, 19_600);
+    assert.equal(combined.cacheReadTokens, 60_000);
+    assert.equal(combined.fileCount, 2);
+
+    // Warm cache hit returns identical totals
+    const cachedRes = await probeAgyTranscriptTokens(paths, combined.nextCache, now);
+    assert.equal(cachedRes.totalTokens, 79_600);
+
+    // Activity probe ignores .db-wal / .db-shm sidecars
+    const act = await probeAgyCliActivity(paths, new Map(), now);
+    assert.equal(act.totalSessions, 2);
+
+    // ANTIGRAVITY_DATA_DIR custom root is included in defaultAgyStatePaths
+    const prevEnv = process.env.ANTIGRAVITY_DATA_DIR;
+    process.env.ANTIGRAVITY_DATA_DIR = `${tmpDir},${convDir}`;
+    try {
+      const customPaths = defaultAgyStatePaths(tmpDir);
+      assert.ok(customPaths.conversationDirs.includes(convDir));
+    } finally {
+      if (prevEnv === undefined) delete process.env.ANTIGRAVITY_DATA_DIR;
+      else process.env.ANTIGRAVITY_DATA_DIR = prevEnv;
+    }
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

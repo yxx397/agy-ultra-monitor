@@ -7,7 +7,7 @@
 ![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-2E7D32)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0-0284C7)
 ![License: MIT](https://img.shields.io/badge/license-MIT-64748B)
-![Version](https://img.shields.io/badge/version-v1.2.6-111827)
+![Version](https://img.shields.io/badge/version-v1.3.0-111827)
 
 ![Agy Ultra Monitor 本机看板预览](docs/preview.png)
 
@@ -16,7 +16,7 @@
 ## 核心特性
 
 - **零第三方依赖**：100% 纯 Node.js（`>= 20`）标准库编写，无 `node_modules`，无编译产物，几分钟即可完整通读全部 5 个源码文件。
-- **全通道 Token 统计**：自动覆盖 `agy` 终端 CLI、Orca 后台会话与 Antigravity IDE；流式读取 `transcript.jsonl` 数值字段并自动挂载 `statusLine` 钩子，精确区分**总吞吐**与**纯新输入/输出**（高缓存命中）。
+- **全通道 Token 统计**：自动覆盖 `agy` 终端 CLI、Orca 后台会话与 Antigravity IDE（支持零依赖只读解析新版 IDE/CLI SQLite `.db` 会话数据库中的 `gen_metadata`/`steps` Protobuf 用量字段，以及流式读取 `transcript.jsonl` 和 `statusLine` 钩子，按会话 ID 去重不双算），精确区分**总吞吐**与**纯新输入/输出**（高缓存命中）。
 - **双模式一步安装**：同一条安装命令，提示时**输入配对码**即同步到远端看板，**直接按回车**即进入纯本机离线模式（零外部联网）。
 - **2026 年 12 月额度对照**：内置 Google AI Pro（1×）/ Ultra 5× / Ultra 20× 每周基准额度参考表，实时换算消耗水位。
 - **安全与隐私优先**：仅监听 `127.0.0.1`，内置 DNS Rebinding 防护、严格 CSP、Origin + 自定义头 CSRF 校验、HTTPS-only 远端限制与 `0600` 配置文件权限。

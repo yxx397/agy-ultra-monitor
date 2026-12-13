@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.0] - 2026-12-13
+
+### Added
+- **原生支持 Antigravity IDE 桌面版精确 Token 统计（零依赖）**：内置只读 SQLite（`node:sqlite`，Node 20 自动回退 `sqlite3` CLI）+ Protobuf 数值解析器，直接读取 `~/.gemini/antigravity/conversations/*.db`、`~/.gemini/antigravity-ide/conversations/*.db`、`~/.config/antigravity/conversations/*.db` 及 `ANTIGRAVITY_DATA_DIR` 下 `gen_metadata` / `steps` / `trajectory_metadata_blob` 中的 Token 计数（含输入、缓存读写、可见输出与思考 Token），跨表与 `transcript.jsonl` 按会话 ID 精确去重，并感知 `.db-wal` 实时更新。
+
+### Fixed
+- **过滤 SQLite 辅助文件防会话多算**：`probeAgyCliActivity` 跳过 `.db-wal` / `.db-shm` / `.db-journal` 辅助文件，避免单个 `.db` 会话被重复计入。
+
 ## [1.2.6] - 2026-12-13
 
 ### Fixed
