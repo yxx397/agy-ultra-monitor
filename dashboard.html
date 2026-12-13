@@ -171,6 +171,7 @@
     .panel {
       background: var(--panel); border: 1px solid var(--rule); border-radius: var(--radius);
       padding: 20px; box-shadow: var(--shadow-card);
+      display: flex; flex-direction: column;
     }
     .panel-head {
       display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 14px; flex-wrap: wrap;
@@ -182,9 +183,10 @@
       padding: 2px 9px; border-radius: 999px;
     }
 
-    .quota-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    #quotaContainer { flex: 1; display: flex; flex-direction: column; justify-content: center; }
+    .quota-grid { display: grid; grid-template-columns: 1fr; gap: 12px; }
     .q-item {
-      border: 1px solid var(--rule); border-radius: 11px; background: var(--panel-alt); padding: 13px 14px;
+      border: 1px solid var(--rule); border-radius: 11px; background: var(--panel-alt); padding: 15px 16px;
       text-align: left; width: 100%; cursor: pointer;
       transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
     }
@@ -211,7 +213,9 @@
     .q-fill.crit { background: var(--crimson); }
     .q-reset { font-size: 11.5px; color: var(--ink-tertiary); }
 
-    .chart-svg { width: 100%; height: 185px; display: block; }
+    .chart-svg { width: 100%; height: 205px; display: block; overflow: visible; }
+    .chart-bar-group { cursor: pointer; }
+    .chart-bar-group:hover .chart-bar { filter: brightness(1.08); }
     .empty-box {
       padding: 26px 16px; text-align: center; color: var(--ink-secondary); font-size: 13px;
       border: 1px dashed var(--steel-border); border-radius: 12px; background: var(--panel-solid);
@@ -324,7 +328,7 @@
           <h2 class="panel-title" id="chartTitle">近 7 天本机每日活跃会话</h2>
           <span class="panel-meta mono" id="chartMeta">—</span>
         </div>
-        <svg class="chart-svg" id="dailyChart" viewBox="0 0 500 185" role="img" aria-label="本机每日活跃趋势"></svg>
+        <svg class="chart-svg" id="dailyChart" viewBox="0 0 520 205" role="img" aria-label="本机每日活跃趋势"></svg>
       </div>
     </section>
 
@@ -451,14 +455,65 @@
       return out;
     }
 
+    function fmtTokenBarM(value) {
+      const n = Number(value || 0);
+      if (n <= 0) return "0";
+      const m = n / 1_000_000;
+      if (m >= 100) return `${Math.round(m)}M`;
+      if (m >= 1) return `${m.toFixed(1).replace(/\.0$/, "")}M`;
+      if (n >= 1_000) return `${(n / 1_000).toFixed(0)}K`;
+      return String(Math.round(n));
+    }
+
+    function computeNiceAxis(rawMax, useTokens) {
+      const ticksCount = 4;
+      const minTop = useTokens ? 4_000 : 4;
+      const target = Math.max(minTop, rawMax);
+      const roughStep = target / ticksCount;
+      const mag = 10 ** Math.floor(Math.log10(roughStep));
+      const norm = roughStep / mag;
+      const niceNorm = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
+      const step = niceNorm * mag;
+      const axisMax = step * ticksCount;
+      const ticks = [];
+      for (let i = 0; i <= ticksCount; i += 1) {
+        ticks.push(i * step);
+      }
+      return { axisMax, ticks };
+    }
+
+    function fmtAxisTick(val, useTokens) {
+      if (val <= 0) return "0";
+      if (!useTokens) return String(Math.round(val));
+      const m = val / 1_000_000;
+      if (m >= 1) return `${Number.isInteger(m) ? m : m.toFixed(1).replace(/\.0$/, "")}M`;
+      if (val >= 1_000) return `${Math.round(val / 1_000)}K`;
+      return String(Math.round(val));
+    }
+
+    function isGeminiQuota(q) {
+      const text = `${q?.groupName || ""} ${q?.label || ""} ${q?.modelId || ""}`;
+      if (/claude|gpt|3p/i.test(text)) return false;
+      return /gemini/i.test(text);
+    }
+
+    function filterLocalDashboardQuotas(rawQuotas) {
+      const list = Array.isArray(rawQuotas) ? rawQuotas : [];
+      const gemini = list.filter(isGeminiQuota);
+      if (gemini.length > 0) return gemini;
+      return list.filter((q) => !/claude|gpt|3p/i.test(`${q?.groupName || ""} ${q?.label || ""} ${q?.modelId || ""}`));
+    }
+
     function renderChart(points, useTokens) {
       const svg = document.getElementById("dailyChart");
-      const W = 500, H = 185, padL = 28, padR = 12, padT = 16, padB = 26;
+      const W = 520, H = 205, padL = 46, padR = 12, padT = 24, padB = 26;
       const plotW = W - padL - padR;
       const plotH = H - padT - padB;
-      const maxVal = Math.max(useTokens ? 1000 : 2, ...points.map((p) => (useTokens ? p.tokens : p.sessions)));
+      const values = points.map((p) => (useTokens ? p.tokens : p.sessions));
+      const rawMax = Math.max(0, ...values);
+      const { axisMax, ticks } = computeNiceAxis(rawMax, useTokens);
       const step = plotW / Math.max(1, points.length);
-      const bw = Math.max(4, Math.min(26, step * 0.62));
+      const bw = Math.max(5, Math.min(28, step * 0.56));
 
       let html = `
         <defs>
@@ -468,19 +523,57 @@
             <stop offset="100%" stop-color="#2563eb" />
           </linearGradient>
         </defs>
-        <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#e2e8f0" />
       `;
+
+      // Y-axis gridlines & tick labels
+      ticks.forEach((tv, ti) => {
+        const y = padT + plotH - (tv / axisMax) * plotH;
+        const isBase = ti === 0;
+        html += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="${isBase ? "#cbd5e1" : "#e2e8f0"}"${isBase ? "" : ' stroke-dasharray="3 3"'} />`;
+        html += `<text x="${padL - 7}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="#64748b" font-size="10" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">${fmtAxisTick(tv, useTokens)}</text>`;
+      });
+      // Left Y-axis spine
+      html += `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#e2e8f0" />`;
+
+      // Determine peak index so dense ranges always display the peak value label cleanly
+      let peakIdx = -1;
+      for (let i = 0; i < values.length; i += 1) {
+        if (values[i] > 0 && (peakIdx === -1 || values[i] > values[peakIdx])) peakIdx = i;
+      }
+
+      let lastValLabelX = -Infinity;
       points.forEach((p, idx) => {
-        const val = useTokens ? p.tokens : p.sessions;
+        const val = values[idx];
         const x = padL + idx * step + (step - bw) / 2;
-        const h = val > 0 ? Math.max(3, (val / maxVal) * plotH) : 2;
+        const cx = x + bw / 2;
+        const h = val > 0 ? Math.max(3, (val / axisMax) * plotH) : 2;
         const y = padT + plotH - h;
-        const tip = useTokens ? `${p.date}: ${fmtTokens(p.tokens)} Token (${p.sessions} 会话)` : `${p.date}: ${p.sessions} 会话`;
-        html += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${val > 0 ? "url(#airyBarGrad)" : "#e2e8f0"}"><title>${tip}</title></rect>`;
-        const showLabel = points.length <= 7 || idx % (points.length === 15 ? 3 : 5) === 0 || idx === points.length - 1;
-        if (showLabel) {
-          html += `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#64748b" font-size="10.5">${p.date}</text>`;
+        const tip = useTokens
+          ? `${p.date}: ${fmtTokens(p.tokens)} Token (${p.sessions} 会话)`
+          : `${p.date}: ${p.sessions} 会话`;
+        const valLabel = useTokens ? fmtTokenBarM(val) : String(val);
+
+        html += `<g class="chart-bar-group"><title>${tip}</title>`;
+        html += `<rect class="chart-bar" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${val > 0 ? "url(#airyBarGrad)" : "#e2e8f0"}" />`;
+
+        // Value label above bar: always show every day for 7d; show non-overlapping positive bars + peak for 15d/30d
+        let showValLabel = false;
+        if (points.length <= 7) {
+          showValLabel = true;
+        } else if (val > 0 && (idx === peakIdx || cx - lastValLabelX >= 34)) {
+          showValLabel = true;
         }
+        if (showValLabel) {
+          lastValLabelX = cx;
+          const labelY = Math.max(12, y - 5);
+          html += `<text x="${cx.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" fill="${val > 0 ? "#1d4ed8" : "#94a3b8"}" font-size="${points.length <= 7 ? "10.5" : "9.5"}" font-weight="${val > 0 ? "700" : "500"}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">${valLabel}</text>`;
+        }
+
+        const showDateLabel = points.length <= 7 || idx % (points.length === 15 ? 3 : 5) === 0 || idx === points.length - 1;
+        if (showDateLabel) {
+          html += `<text x="${cx.toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#64748b" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">${p.date}</text>`;
+        }
+        html += `</g>`;
       });
       svg.innerHTML = html;
     }
@@ -516,7 +609,8 @@
             : `当前版本 v${ver.current || "—"}，点击检查是否有新版本`;
         }
       }
-      const quotas = (ag.models && ag.models.length > 0 ? ag.models : agy.quotas) || [];
+      const rawQuotas = (ag.models && ag.models.length > 0 ? ag.models : agy.quotas) || [];
+      const quotas = filterLocalDashboardQuotas(rawQuotas);
       const host = (() => {
         try { return snapshot.endpoint ? new URL(snapshot.endpoint).host : null; } catch { return null; }
       })();

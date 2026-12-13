@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.1] - 2026-12-13
+
+### Changed
+- **本机 127 看板聚焦 Gemini 配额与柱状图可读性**：
+  - 左侧「当前配额窗口」仅展示 `Gemini · 5h` 与 `Gemini · 每周` 两张卡片（不展示 Claude/GPT 卡片），远端管理看板上报数据不受影响；
+  - 右侧「每日 Token 消耗」柱状图新增纵坐标刻度与水平参考线，并在柱子上方直观标注每日消耗的 `M` 数值。
+
 ## [1.3.0] - 2026-12-13
 
 ### Added
