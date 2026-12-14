@@ -72,17 +72,67 @@ export function recordStatuslinePayload(
 
   const config = readJsonSafe(join(agentDir, "config.json"), {});
   const expectedAccount = typeof config.account === "string" ? config.account.trim().toLowerCase() : "";
-  if (expectedAccount && metrics.email && metrics.email !== expectedAccount) {
-    return { recorded: false, reason: "account_mismatch" };
-  }
-
   const telemetryPath = join(agentDir, "agy-telemetry.json");
-  const state = readJsonSafe(telemetryPath, { sessions: {}, daily: {}, recentMinutes: {}, lastEmail: null, updatedAt: null });
+  const state = readJsonSafe(telemetryPath, {
+    sessions: {},
+    foreignSessions: {},
+    daily: {},
+    recentMinutes: {},
+    lastEmail: null,
+    lastObservedEmail: null,
+    lastObservedAt: null,
+    updatedAt: null,
+  });
   if (!state.sessions || typeof state.sessions !== "object") state.sessions = {};
+  if (!state.foreignSessions || typeof state.foreignSessions !== "object") state.foreignSessions = {};
   if (!state.daily || typeof state.daily !== "object") state.daily = {};
   if (!state.recentMinutes || typeof state.recentMinutes !== "object") state.recentMinutes = {};
 
   const nowIso = now.toISOString();
+  const persistTelemetry = () => {
+    const foreignEntries = Object.entries(state.foreignSessions)
+      .sort((a, b) => String(b[1] || "").localeCompare(String(a[1] || "")))
+      .slice(0, MAX_SESSIONS);
+    state.foreignSessions = Object.fromEntries(foreignEntries);
+    mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+    const tmpPath = `${telemetryPath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      writeFileSync(tmpPath, JSON.stringify(state), { encoding: "utf8", mode: 0o600 });
+      let renamed = false;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          renameSync(tmpPath, telemetryPath);
+          renamed = true;
+          break;
+        } catch (err) {
+          if ((err?.code === "EPERM" || err?.code === "EBUSY") && attempt < 2) {
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (!renamed) throw new Error("rename failed");
+      return true;
+    } catch {
+      try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+      return false;
+    }
+  };
+
+  if (expectedAccount && metrics.email && metrics.email !== expectedAccount) {
+    let foreignSessionRecorded = false;
+    if (metrics.sessionId && !state.sessions[metrics.sessionId]) {
+      state.foreignSessions[metrics.sessionId] = nowIso;
+      foreignSessionRecorded = true;
+    }
+    state.lastObservedEmail = metrics.email;
+    state.lastObservedAt = nowIso;
+    state.updatedAt = nowIso;
+    persistTelemetry();
+    return { recorded: false, reason: "account_mismatch", foreignSessionRecorded };
+  }
+
   let tokensDelta = 0;
 
   if (metrics.sessionId) {
@@ -116,7 +166,11 @@ export function recordStatuslinePayload(
     }
   }
 
-  if (metrics.email) state.lastEmail = metrics.email;
+  if (metrics.email) {
+    state.lastEmail = metrics.email;
+    state.lastObservedEmail = metrics.email;
+    state.lastObservedAt = nowIso;
+  }
   state.updatedAt = nowIso;
 
   const sessionEntries = Object.entries(state.sessions)
@@ -136,27 +190,7 @@ export function recordStatuslinePayload(
     .slice(-MAX_RECENT_MINUTES);
   state.recentMinutes = Object.fromEntries(minuteEntries);
 
-  mkdirSync(agentDir, { recursive: true, mode: 0o700 });
-  const tmpPath = `${telemetryPath}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    writeFileSync(tmpPath, JSON.stringify(state), { encoding: "utf8", mode: 0o600 });
-    let renamed = false;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        renameSync(tmpPath, telemetryPath);
-        renamed = true;
-        break;
-      } catch (err) {
-        if ((err?.code === "EPERM" || err?.code === "EBUSY") && attempt < 2) {
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
-          continue;
-        }
-        throw err;
-      }
-    }
-    if (!renamed) throw new Error("rename failed");
-  } catch {
-    try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+  if (!persistTelemetry()) {
     return { recorded: false, reason: "write_failed" };
   }
 

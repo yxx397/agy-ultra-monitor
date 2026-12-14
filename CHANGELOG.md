@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.6] - 2026-12-14
+
+### Fixed
+- **彻底隔离非家庭组账号切换后的 Token 混算**：
+  - `statusline-hook.mjs` 在检测到非家庭组邮箱会话时，立即将新会话 `session_id` 写入 `foreignSessions` 排除表并更新最近观测邮箱；`probeAgyTranscriptTokens` 扫描本地 `.db` / `transcript.jsonl` 时直接跳过非家庭组会话（快于 30 秒闪切也不漏网）；
+  - `agent.mjs` 新增持久化排除账本 `account-filter.json`（`applyForeignAccountFilter`）：在非家庭组 CLI/IDE 账号活跃期间自动记录全盘 `.db` / `transcript.jsonl` 的日级与分钟级 Token 增量，切回家庭组账号（或重启守护进程）后永久精准扣减，确保切走不统计、切回也不混算，且不影响原有历史家庭组数据。
+
 ## [1.3.5] - 2026-12-14
 
 ### Added

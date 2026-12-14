@@ -1187,7 +1187,13 @@ export async function probeAgyTranscriptTokens(
   paths = defaultAgyStatePaths(),
   cache = new Map(),
   now = new Date(),
+  { excludedSessionIds = null } = {},
 ) {
+  const excludedSet = excludedSessionIds instanceof Set
+    ? excludedSessionIds
+    : Array.isArray(excludedSessionIds)
+      ? new Set(excludedSessionIds)
+      : null;
   const orcaBrainDirs = await expandOrcaSubdirs(paths.orcaSessionRoots, "brain");
   const allBrainDirs = [...(paths.brainDirs || []), ...orcaBrainDirs];
   const orcaConvDirs = await expandOrcaSubdirs(paths.orcaSessionRoots, "conversations");
@@ -1435,7 +1441,8 @@ export async function probeAgyTranscriptTokens(
   }
 
   const daily = {};
-  for (const convDays of perConvDaily.values()) {
+  for (const [convId, convDays] of perConvDaily.entries()) {
+    if (excludedSet?.has(convId)) continue;
     for (const [dayKey, entry] of Object.entries(convDays)) {
       if (dayKey < cutoffKey) continue;
       const dst = daily[dayKey] || { totalTokens: 0, freshTokens: 0, cacheReadTokens: 0 };
@@ -1447,7 +1454,8 @@ export async function probeAgyTranscriptTokens(
   }
 
   const minutesByDay = {};
-  for (const convMins of perConvMinutes.values()) {
+  for (const [convId, convMins] of perConvMinutes.entries()) {
+    if (excludedSet?.has(convId)) continue;
     for (const [dayKey, dayMins] of Object.entries(convMins)) {
       if (dayKey < minuteCutoffKey || !dayMins) continue;
       const dst = minutesByDay[dayKey] || (minutesByDay[dayKey] = {});
@@ -1466,7 +1474,7 @@ export async function probeAgyTranscriptTokens(
     cacheReadTokens += entry.cacheReadTokens;
   }
 
-  const uniqueConvIds = new Set([...filesByConvId.keys(), ...dbFilesByConvId.keys()]);
+  const uniqueConvIds = new Set([...filesByConvId.keys(), ...dbFilesByConvId.keys()].filter((id) => !excludedSet?.has(id)));
   return {
     daily,
     minutesByDay,

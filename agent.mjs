@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { access, mkdir, readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
@@ -201,10 +201,220 @@ export function loadSavedConfig(configPath = defaultAgentConfigPath()) {
 export function loadHookTelemetry(telemetryPath) {
   try {
     const parsed = JSON.parse(readFileSync(telemetryPath, "utf8"));
-    return parsed && typeof parsed === "object" ? parsed : { daily: {}, lastEmail: null };
+    return parsed && typeof parsed === "object" ? parsed : { daily: {}, foreignSessions: {}, lastEmail: null };
   } catch {
-    return { daily: {}, lastEmail: null };
+    return { daily: {}, foreignSessions: {}, lastEmail: null };
   }
+}
+
+export function loadAccountFilterLedger(ledgerPath) {
+  try {
+    const parsed = JSON.parse(readFileSync(ledgerPath, "utf8"));
+    if (parsed && typeof parsed === "object") {
+      return {
+        expectedAccount: typeof parsed.expectedAccount === "string" ? parsed.expectedAccount.trim().toLowerCase() : "",
+        initialized: Boolean(parsed.initialized),
+        prevRawDaily: parsed.prevRawDaily && typeof parsed.prevRawDaily === "object" ? parsed.prevRawDaily : {},
+        excludedDaily: parsed.excludedDaily && typeof parsed.excludedDaily === "object" ? parsed.excludedDaily : {},
+        prevRawMinutes: parsed.prevRawMinutes && typeof parsed.prevRawMinutes === "object" ? parsed.prevRawMinutes : {},
+        excludedMinutes: parsed.excludedMinutes && typeof parsed.excludedMinutes === "object" ? parsed.excludedMinutes : {},
+        updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
+      };
+    }
+  } catch {
+    // Missing or unreadable ledger
+  }
+  return {
+    expectedAccount: "",
+    initialized: false,
+    prevRawDaily: {},
+    excludedDaily: {},
+    prevRawMinutes: {},
+    excludedMinutes: {},
+    updatedAt: null,
+  };
+}
+
+export function saveAccountFilterLedger(ledgerPath, ledger) {
+  if (!ledgerPath) return false;
+  const dir = dirname(ledgerPath);
+  const tmpPath = `${ledgerPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(tmpPath, JSON.stringify(ledger), { encoding: "utf8", mode: 0o600 });
+    renameSync(tmpPath, ledgerPath);
+    return true;
+  } catch {
+    try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    return false;
+  }
+}
+
+// Tracks disk-wide transcript/.db token deltas observed while a non-family account is active,
+// and permanently subtracts those foreign deltas after the user switches back to the family account.
+export function applyForeignAccountFilter(
+  inputLedger,
+  { expectedAccount = "", activeEmail = null, rawDaily = {}, rawMinutesByDay = {}, now = new Date() } = {},
+) {
+  const normExpected = typeof expectedAccount === "string" ? expectedAccount.trim().toLowerCase() : "";
+  const normActive = typeof activeEmail === "string" && activeEmail.includes("@") ? activeEmail.trim().toLowerCase() : null;
+  if (!normExpected) {
+    return {
+      isForeign: false,
+      daily: rawDaily,
+      minutesByDay: rawMinutesByDay,
+      freshTokens: Object.values(rawDaily).reduce((s, d) => s + Number(d?.freshTokens ?? 0), 0),
+      cacheReadTokens: Object.values(rawDaily).reduce((s, d) => s + Number(d?.cacheReadTokens ?? 0), 0),
+      ledger: inputLedger,
+      dirty: false,
+    };
+  }
+
+  const dayCutoff = BEIJING_DATE_FMT.format(new Date(now.getTime() - 35 * 86_400_000));
+  const minCutoff = BEIJING_DATE_FMT.format(new Date(now.getTime() - 10 * 86_400_000));
+  const sameAccount = inputLedger?.expectedAccount === normExpected;
+  const ledger = sameAccount
+    ? {
+        expectedAccount: normExpected,
+        initialized: Boolean(inputLedger.initialized),
+        prevRawDaily: { ...(inputLedger.prevRawDaily || {}) },
+        excludedDaily: { ...(inputLedger.excludedDaily || {}) },
+        prevRawMinutes: Object.fromEntries(
+          Object.entries(inputLedger.prevRawMinutes || {})
+            .filter(([k, v]) => k >= minCutoff && v && typeof v === "object")
+            .map(([k, v]) => [k, { ...v }]),
+        ),
+        excludedMinutes: Object.fromEntries(
+          Object.entries(inputLedger.excludedMinutes || {})
+            .filter(([k, v]) => k >= minCutoff && v && typeof v === "object")
+            .map(([k, v]) => [k, { ...v }]),
+        ),
+        updatedAt: inputLedger.updatedAt || null,
+      }
+    : {
+        expectedAccount: normExpected,
+        initialized: false,
+        prevRawDaily: {},
+        excludedDaily: {},
+        prevRawMinutes: {},
+        excludedMinutes: {},
+        updatedAt: null,
+      };
+
+  for (const key of Object.keys(ledger.prevRawDaily)) {
+    if (key < dayCutoff) delete ledger.prevRawDaily[key];
+  }
+  for (const key of Object.keys(ledger.excludedDaily)) {
+    if (key < dayCutoff) delete ledger.excludedDaily[key];
+  }
+
+  const isForeign = Boolean(normActive && normActive !== normExpected);
+  let dirty = !sameAccount || !ledger.initialized;
+
+  if (isForeign && ledger.initialized) {
+    for (const [dayKey, entry] of Object.entries(rawDaily || {})) {
+      if (dayKey < dayCutoff) continue;
+      const curr = Math.max(0, Math.round(Number(entry?.totalTokens ?? 0)));
+      const prev = Math.max(0, Math.round(Number(ledger.prevRawDaily[dayKey] ?? 0)));
+      if (curr > prev) {
+        ledger.excludedDaily[dayKey] = Math.max(0, Math.round(Number(ledger.excludedDaily[dayKey] ?? 0))) + (curr - prev);
+        dirty = true;
+      }
+    }
+    for (const [dayKey, dayMins] of Object.entries(rawMinutesByDay || {})) {
+      if (dayKey < minCutoff || !dayMins || typeof dayMins !== "object") continue;
+      const prevDayMins = ledger.prevRawMinutes[dayKey] || {};
+      const exclDayMins = ledger.excludedMinutes[dayKey] || (ledger.excludedMinutes[dayKey] = {});
+      for (const [minKey, rawVal] of Object.entries(dayMins)) {
+        const curr = Math.max(0, Math.round(Number(rawVal ?? 0)));
+        const prev = Math.max(0, Math.round(Number(prevDayMins[minKey] ?? 0)));
+        if (curr > prev) {
+          exclDayMins[minKey] = Math.max(0, Math.round(Number(exclDayMins[minKey] ?? 0))) + (curr - prev);
+          dirty = true;
+        }
+      }
+    }
+  }
+
+  // Advance raw baselines to current disk snapshot
+  const nextPrevRawDaily = {};
+  for (const [dayKey, entry] of Object.entries(rawDaily || {})) {
+    if (dayKey < dayCutoff) continue;
+    const curr = Math.max(0, Math.round(Number(entry?.totalTokens ?? 0)));
+    if (curr !== Number(ledger.prevRawDaily[dayKey] ?? 0)) dirty = true;
+    nextPrevRawDaily[dayKey] = curr;
+  }
+  ledger.prevRawDaily = nextPrevRawDaily;
+
+  const nextPrevRawMinutes = {};
+  for (const [dayKey, dayMins] of Object.entries(rawMinutesByDay || {})) {
+    if (dayKey < minCutoff || !dayMins || typeof dayMins !== "object") continue;
+    const copied = {};
+    for (const [minKey, rawVal] of Object.entries(dayMins)) {
+      const curr = Math.max(0, Math.round(Number(rawVal ?? 0)));
+      if (curr > 0) copied[minKey] = curr;
+      if (curr !== Number(ledger.prevRawMinutes[dayKey]?.[minKey] ?? 0)) dirty = true;
+    }
+    if (Object.keys(copied).length > 0) nextPrevRawMinutes[dayKey] = copied;
+  }
+  ledger.prevRawMinutes = nextPrevRawMinutes;
+  ledger.initialized = true;
+  if (dirty) ledger.updatedAt = now.toISOString();
+
+  if (isForeign) {
+    return {
+      isForeign: true,
+      daily: {},
+      minutesByDay: {},
+      freshTokens: 0,
+      cacheReadTokens: 0,
+      ledger,
+      dirty,
+    };
+  }
+
+  const filteredDaily = {};
+  let freshTokens = 0;
+  let cacheReadTokens = 0;
+  for (const [dayKey, entry] of Object.entries(rawDaily || {})) {
+    if (dayKey < dayCutoff) continue;
+    const rawTotal = Math.max(0, Math.round(Number(entry?.totalTokens ?? 0)));
+    const excl = Math.max(0, Math.round(Number(ledger.excludedDaily[dayKey] ?? 0)));
+    const kept = Math.max(0, rawTotal - excl);
+    if (kept <= 0) continue;
+    const ratio = rawTotal > 0 ? kept / rawTotal : 0;
+    const keptFresh = Math.round(Number(entry?.freshTokens ?? 0) * ratio);
+    const keptCache = Math.round(Number(entry?.cacheReadTokens ?? 0) * ratio);
+    filteredDaily[dayKey] = {
+      totalTokens: kept,
+      freshTokens: keptFresh,
+      cacheReadTokens: keptCache,
+    };
+    freshTokens += keptFresh;
+    cacheReadTokens += keptCache;
+  }
+
+  const filteredMinutesByDay = {};
+  for (const [dayKey, dayMins] of Object.entries(rawMinutesByDay || {})) {
+    if (dayKey < minCutoff || !dayMins || typeof dayMins !== "object") continue;
+    const exclDayMins = ledger.excludedMinutes[dayKey] || {};
+    const outMins = {};
+    for (const [minKey, rawVal] of Object.entries(dayMins)) {
+      const kept = Math.max(0, Math.round(Number(rawVal ?? 0)) - Math.max(0, Math.round(Number(exclDayMins[minKey] ?? 0))));
+      if (kept > 0) outMins[minKey] = kept;
+    }
+    if (Object.keys(outMins).length > 0) filteredMinutesByDay[dayKey] = outMins;
+  }
+
+  return {
+    isForeign: false,
+    daily: filteredDaily,
+    minutesByDay: filteredMinutesByDay,
+    freshTokens,
+    cacheReadTokens,
+    ledger,
+    dirty,
+  };
 }
 
 const BEIJING_DATE_FMT = new Intl.DateTimeFormat("en-CA", {
@@ -373,6 +583,7 @@ export async function collectSample(state, opts) {
   const nowIso = calibratedNow.toISOString();
   let antigravity = { status: "not_running", pid: null, port: null, method: null, accountEmail: null, models: [] };
 
+  let foreignIdeEmail = null;
   if (opts.demo) {
     antigravity = {
       status: "connected",
@@ -392,8 +603,9 @@ export async function collectSample(state, opts) {
     for (const proc of procs) {
       const result = await queryAntigravityQuota(proc);
       if (result.status === "connected") {
-        // Skip unrelated non-family IDE sessions when --account is specified
+        // Skip unrelated non-family IDE sessions for quota reporting, but remember foreign IDE email for token exclusion
         if (opts.account && result.accountEmail && result.accountEmail !== opts.account) {
+          if (!foreignIdeEmail) foreignIdeEmail = result.accountEmail;
           continue;
         }
         antigravity = result;
@@ -417,10 +629,27 @@ export async function collectSample(state, opts) {
   state.stats.geminiRequests += otel.requestCount;
   state.stats.geminiTokens += otel.totalTokens;
 
+  const configDir = dirname(opts.configPath || defaultAgentConfigPath());
+  const telemetryPath = state.telemetryPath || join(configDir, "agy-telemetry.json");
+  const filterLedgerPath = opts.filterLedgerPath || join(configDir, "account-filter.json");
+  const hookState = opts.demo ? { daily: {}, foreignSessions: {}, lastEmail: null, lastObservedEmail: null, lastObservedAt: null } : loadHookTelemetry(telemetryPath);
+  const hookObservedEmail = typeof hookState.lastObservedEmail === "string" && hookState.lastObservedEmail.includes("@")
+    ? hookState.lastObservedEmail.trim().toLowerCase()
+    : null;
+  const hookObservedRecent = Boolean(
+    hookObservedEmail
+    && typeof hookState.lastObservedAt === "string"
+    && Number.isFinite(Date.parse(hookState.lastObservedAt))
+    && Math.abs(calibratedNow.getTime() - Date.parse(hookState.lastObservedAt)) <= 5 * 60_000,
+  );
+  const hookAccountSwitched = Boolean(hookObservedRecent && hookObservedEmail !== state.lastObservedHookEmail);
+  if (hookObservedRecent) state.lastObservedHookEmail = hookObservedEmail;
+
   const monoNow = performance.now();
   const shouldRefreshAgyQuota = !opts.demo
-    && (!state.lastAgyQuotaMono || monoNow < state.lastAgyQuotaMono || monoNow - state.lastAgyQuotaMono >= 60_000);
+    && (hookAccountSwitched || !state.lastAgyQuotaMono || monoNow < state.lastAgyQuotaMono || monoNow - state.lastAgyQuotaMono >= 60_000);
 
+  const foreignSessionIds = new Set(Object.keys(hookState.foreignSessions || {}));
   const agyPaths = opts.agyPaths || defaultAgyStatePaths();
   const [agyProcs, agyActivity, agyQuotaResult, transcriptTokens] = await Promise.all([
     opts.demo ? Promise.resolve([{ pid: 17427, command: "agy" }]) : discoverAgyCliProcesses(),
@@ -428,7 +657,7 @@ export async function collectSample(state, opts) {
     shouldRefreshAgyQuota ? queryAgyCliUsage(opts.agyBinaries) : Promise.resolve(state.agyQuota),
     opts.demo
       ? Promise.resolve({ daily: {}, minutesByDay: {}, totalTokens: 0, freshTokens: 0, cacheReadTokens: 0, fileCount: 0, nextCache: state.transcriptCache || new Map() })
-      : probeAgyTranscriptTokens(agyPaths, state.transcriptCache, calibratedNow),
+      : probeAgyTranscriptTokens(agyPaths, state.transcriptCache, calibratedNow, { excludedSessionIds: foreignSessionIds }),
   ]);
   if (shouldRefreshAgyQuota) {
     state.lastAgyQuotaMono = performance.now();
@@ -449,15 +678,44 @@ export async function collectSample(state, opts) {
     }
   }
 
-  const telemetryPath = join(dirname(opts.configPath || defaultAgentConfigPath()), "agy-telemetry.json");
-  const hookState = opts.demo ? { daily: {}, lastEmail: null } : loadHookTelemetry(telemetryPath);
   const hookDailyRaw = hookState.daily && typeof hookState.daily === "object" ? hookState.daily : {};
   const hookEmail = typeof hookState.lastEmail === "string" && hookState.lastEmail.includes("@") ? hookState.lastEmail.trim().toLowerCase() : null;
-  const cliActiveEmail = agyQuota.accountEmail || hookEmail || null;
-  const detectedActiveEmail = antigravity.accountEmail || cliActiveEmail || null;
+  const cliActiveEmail = agyQuota.accountEmail || (hookObservedRecent ? hookObservedEmail : null) || hookEmail || null;
+  const detectedActiveEmail = antigravity.accountEmail
+    || (foreignIdeEmail && agyProcs.length === 0 ? foreignIdeEmail : null)
+    || cliActiveEmail
+    || foreignIdeEmail
+    || null;
   const skipCliForForeignAccount = Boolean(opts.account && cliActiveEmail && cliActiveEmail !== opts.account);
-  const skipTranscriptForForeignAccount = Boolean(opts.account && detectedActiveEmail && detectedActiveEmail !== opts.account);
-  const transcriptDaily = skipTranscriptForForeignAccount ? {} : (transcriptTokens.daily || {});
+
+  const currentLedger = state.accountFilterLedger || (opts.demo ? null : loadAccountFilterLedger(filterLedgerPath));
+  const filterResult = opts.demo
+    ? {
+        isForeign: false,
+        daily: {},
+        minutesByDay: {},
+        freshTokens: 0,
+        cacheReadTokens: 0,
+        ledger: currentLedger,
+        dirty: false,
+      }
+    : applyForeignAccountFilter(currentLedger, {
+        expectedAccount: opts.account || "",
+        activeEmail: detectedActiveEmail,
+        rawDaily: transcriptTokens.daily || {},
+        rawMinutesByDay: transcriptTokens.minutesByDay || {},
+        now: calibratedNow,
+      });
+  if (!opts.demo && filterResult.ledger) {
+    state.accountFilterLedger = filterResult.ledger;
+    if (filterResult.dirty) {
+      saveAccountFilterLedger(filterLedgerPath, filterResult.ledger);
+    }
+  }
+
+  const skipTranscriptForForeignAccount = filterResult.isForeign;
+  const transcriptDaily = skipTranscriptForForeignAccount ? {} : (filterResult.daily || {});
+  const transcriptMinutesByDay = skipTranscriptForForeignAccount ? {} : (filterResult.minutesByDay || {});
   const hookDaily = skipCliForForeignAccount ? {} : hookDailyRaw;
   const filteredAgyQuotas = skipCliForForeignAccount ? [] : agyQuota.buckets;
 
@@ -502,7 +760,7 @@ export async function collectSample(state, opts) {
     if (!opts.demo) {
       const transcriptStartTokens = skipTranscriptForForeignAccount
         ? 0
-        : sumTokensOnDaySince(transcriptTokens.minutesByDay, rawWeeklyCycle.startDate, rawWeeklyCycle.startMs);
+        : sumTokensOnDaySince(transcriptMinutesByDay, rawWeeklyCycle.startDate, rawWeeklyCycle.startMs);
       const hookStartTokens = skipCliForForeignAccount
         ? 0
         : sumHookRecentMinutesOnDaySince(hookState.recentMinutes, rawWeeklyCycle.startDate, rawWeeklyCycle.startMs);
@@ -552,8 +810,8 @@ export async function collectSample(state, opts) {
     stats: {
       ...state.stats,
       agyHookTokens: totalHookTokens,
-      freshTokens: skipTranscriptForForeignAccount ? 0 : transcriptTokens.freshTokens,
-      cacheReadTokens: skipTranscriptForForeignAccount ? 0 : transcriptTokens.cacheReadTokens,
+      freshTokens: skipTranscriptForForeignAccount ? 0 : filterResult.freshTokens,
+      cacheReadTokens: skipTranscriptForForeignAccount ? 0 : filterResult.cacheReadTokens,
     },
     historyPct: [...state.historyPct],
     sync: state.sync ? { ...state.sync } : { status: "local_only", lastSuccessAt: null, lastError: null },

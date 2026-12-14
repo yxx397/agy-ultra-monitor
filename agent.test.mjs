@@ -23,7 +23,7 @@ import {
   readGeminiTelemetryDelta,
   sumTokensOnDaySince,
 } from "./probe.mjs";
-import { buildIdempotencyKey, checkRemoteVersion, collectSample, compareSemver, getCalibratedNowIso, isAllowedLoopbackHost, overlayLiveHookTelemetry, parseArgs, parseServerTimeMs, readLocalVersion, resolveIngestEndpoint, runAutoUpdateCheck, runWithWatchdog, startUiServer, sumHookRecentMinutesOnDaySince } from "./agent.mjs";
+import { applyForeignAccountFilter, buildIdempotencyKey, checkRemoteVersion, collectSample, compareSemver, getCalibratedNowIso, isAllowedLoopbackHost, loadAccountFilterLedger, overlayLiveHookTelemetry, parseArgs, parseServerTimeMs, readLocalVersion, resolveIngestEndpoint, runAutoUpdateCheck, runWithWatchdog, saveAccountFilterLedger, startUiServer, sumHookRecentMinutesOnDaySince } from "./agent.mjs";
 import { assertSafeInstallDir, buildLaunchdPlist, buildSystemdService, buildWindowsVbs, configureAgyStatuslineHook, decodePairingCode, DEVICE_ID_RE, encodePairingCode, ensurePersistentDeviceId, isValidPairingCodeFormat, normalizePairingCode, pickSafeProxyEnv, resolveServerOrigin, restoreAgyStatuslineHook, runInstaller, runSelfUpgrade, syncRepoBeforeInstall } from "./install.mjs";
 import { isSafeUpstreamFile, recordStatuslinePayload } from "./statusline-hook.mjs";
 
@@ -1669,6 +1669,178 @@ test("v1.3.5 multi-device fingerprint: persistent deviceId survives reinstall an
     } finally {
       srv.close();
     }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v1.3.6 foreign account isolation: excludes foreign sessions and disk deltas even after switching back to family account", async () => {
+  const tmpDir = await mkdtemp(join(os.tmpdir(), "agy-mon-foreign-"));
+  try {
+    const { mkdir } = await import("node:fs/promises");
+    const agentDir = join(tmpDir, "agent-dir");
+    const brainDir = join(tmpDir, "brain");
+    await mkdir(agentDir, { recursive: true });
+    await writeFile(join(agentDir, "config.json"), JSON.stringify({ account: "family@example.com" }), "utf8");
+
+    const now = new Date("2026-12-14T06:00:00Z"); // 2026-12-14 14:00 BJ
+    const dayKey = "2026-12-14";
+    const minKey1 = String(Math.floor(Date.parse("2026-12-14T05:00:00Z") / 60_000));
+    const minKey2 = String(Math.floor(Date.parse("2026-12-14T05:30:00Z") / 60_000));
+    const minKey3 = String(Math.floor(Date.parse("2026-12-14T05:50:00Z") / 60_000));
+
+    // 1. Defense layer 1 (real-time statusline hook): foreign session is blacklisted immediately even before 30s poll
+    const rFam = recordStatuslinePayload(
+      { session_id: "s-fam-1", email: "family@example.com", context_window: { total_input_tokens: 20_000, total_output_tokens: 10_000 } },
+      { agentDir, now },
+    );
+    assert.equal(rFam.recorded, true);
+    const rPriv = recordStatuslinePayload(
+      { session_id: "s-priv-fast", email: "personal@example.com", context_window: { total_input_tokens: 60_000, total_output_tokens: 20_000 } },
+      { agentDir, now },
+    );
+    assert.equal(rPriv.recorded, false);
+    assert.equal(rPriv.reason, "account_mismatch");
+    assert.equal(rPriv.foreignSessionRecorded, true);
+
+    const tel = JSON.parse(await readFile(join(agentDir, "agy-telemetry.json"), "utf8"));
+    assert.equal(tel.daily[dayKey].totalTokens, 30_000);
+    assert.ok(tel.foreignSessions["s-priv-fast"]);
+    assert.equal(tel.foreignSessions["s-fam-1"], undefined);
+
+    // Put both sessions on disk in the shared brain dir; probeAgyTranscriptTokens skips s-priv-fast
+    const famLog = join(brainDir, "s-fam-1", ".system_generated", "logs");
+    const privLog = join(brainDir, "s-priv-fast", ".system_generated", "logs");
+    await mkdir(famLog, { recursive: true });
+    await mkdir(privLog, { recursive: true });
+    await writeFile(join(famLog, "transcript.jsonl"), `${JSON.stringify({ created_at: "2026-12-14T05:00:00Z", input_tokens: 20_000, output_tokens: 10_000, cache_read_tokens: 0 })}\n`, "utf8");
+    await writeFile(join(privLog, "transcript.jsonl"), `${JSON.stringify({ created_at: "2026-12-14T05:20:00Z", input_tokens: 60_000, output_tokens: 20_000, cache_read_tokens: 0 })}\n`, "utf8");
+
+    const paths = { conversationDirs: [], brainDirs: [brainDir], orcaSessionRoots: [], metaFiles: [] };
+    const probed = await probeAgyTranscriptTokens(paths, new Map(), now, {
+      excludedSessionIds: new Set(Object.keys(tel.foreignSessions)),
+    });
+    assert.equal(probed.daily[dayKey].totalTokens, 30_000);
+    assert.equal(probed.fileCount, 1);
+
+    // 2. Defense layer 2 (persistent account-filter ledger for IDE / non-hook sessions):
+    // T1: family account baseline 100k
+    const ledgerPath = join(agentDir, "account-filter.json");
+    const step1 = applyForeignAccountFilter(loadAccountFilterLedger(ledgerPath), {
+      expectedAccount: "family@example.com",
+      activeEmail: "family@example.com",
+      rawDaily: { [dayKey]: { totalTokens: 100_000, freshTokens: 20_000, cacheReadTokens: 80_000 } },
+      rawMinutesByDay: { [dayKey]: { [minKey1]: 100_000 } },
+      now,
+    });
+    assert.equal(step1.isForeign, false);
+    assert.equal(step1.daily[dayKey].totalTokens, 100_000);
+    saveAccountFilterLedger(ledgerPath, step1.ledger);
+
+    // T2: user switches to personal@example.com and burns 40k on disk -> suppressed now and recorded in exclusion ledger
+    const step2 = applyForeignAccountFilter(loadAccountFilterLedger(ledgerPath), {
+      expectedAccount: "family@example.com",
+      activeEmail: "personal@example.com",
+      rawDaily: { [dayKey]: { totalTokens: 140_000, freshTokens: 30_000, cacheReadTokens: 110_000 } },
+      rawMinutesByDay: { [dayKey]: { [minKey1]: 100_000, [minKey2]: 40_000 } },
+      now,
+    });
+    assert.equal(step2.isForeign, true);
+    assert.deepEqual(step2.daily, {});
+    assert.equal(step2.ledger.excludedDaily[dayKey], 40_000);
+    assert.equal(step2.ledger.excludedMinutes[dayKey][minKey2], 40_000);
+    saveAccountFilterLedger(ledgerPath, step2.ledger);
+
+    // T3: after daemon restart (reloaded from disk), user switches back to family@example.com and burns 15k -> 115k total (40k foreign stays excluded!)
+    const step3 = applyForeignAccountFilter(loadAccountFilterLedger(ledgerPath), {
+      expectedAccount: "family@example.com",
+      activeEmail: "family@example.com",
+      rawDaily: { [dayKey]: { totalTokens: 155_000, freshTokens: 35_000, cacheReadTokens: 120_000 } },
+      rawMinutesByDay: { [dayKey]: { [minKey1]: 100_000, [minKey2]: 40_000, [minKey3]: 15_000 } },
+      now,
+    });
+    assert.equal(step3.isForeign, false);
+    assert.equal(step3.daily[dayKey].totalTokens, 115_000);
+    assert.equal(sumTokensOnDaySince(step3.minutesByDay, dayKey, Date.parse("2026-12-14T05:10:00Z")), 15_000);
+
+    // 3. Cold start while already logged into foreign account must NOT wipe historical family tokens, only subsequent foreign deltas
+    const cold1 = applyForeignAccountFilter(null, {
+      expectedAccount: "family@example.com",
+      activeEmail: "personal@example.com",
+      rawDaily: { [dayKey]: { totalTokens: 100_000, freshTokens: 20_000, cacheReadTokens: 80_000 } },
+      rawMinutesByDay: { [dayKey]: { [minKey1]: 100_000 } },
+      now,
+    });
+    assert.equal(cold1.isForeign, true);
+    assert.equal(cold1.ledger.excludedDaily[dayKey] ?? 0, 0);
+    const cold2 = applyForeignAccountFilter(cold1.ledger, {
+      expectedAccount: "family@example.com",
+      activeEmail: "personal@example.com",
+      rawDaily: { [dayKey]: { totalTokens: 125_000, freshTokens: 25_000, cacheReadTokens: 100_000 } },
+      rawMinutesByDay: { [dayKey]: { [minKey1]: 100_000, [minKey2]: 25_000 } },
+      now,
+    });
+    assert.equal(cold2.ledger.excludedDaily[dayKey], 25_000);
+    const cold3 = applyForeignAccountFilter(cold2.ledger, {
+      expectedAccount: "family@example.com",
+      activeEmail: "family@example.com",
+      rawDaily: { [dayKey]: { totalTokens: 125_000, freshTokens: 25_000, cacheReadTokens: 100_000 } },
+      rawMinutesByDay: { [dayKey]: { [minKey1]: 100_000, [minKey2]: 25_000 } },
+      now,
+    });
+    assert.equal(cold3.daily[dayKey].totalTokens, 100_000);
+
+    // 4. End-to-end collectSample: switch family -> personal (writes non-hook IDE session) -> back to family
+    const e2eBrain = join(tmpDir, "e2e-brain");
+    const e2eAgentDir = join(tmpDir, "e2e-agent");
+    await mkdir(e2eAgentDir, { recursive: true });
+    const ideLogA = join(e2eBrain, "ide-fam", ".system_generated", "logs");
+    const ideLogB = join(e2eBrain, "ide-priv", ".system_generated", "logs");
+    await mkdir(ideLogA, { recursive: true });
+    await mkdir(ideLogB, { recursive: true });
+    const todayKey = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+    const recentIso = new Date(Date.now() - 60_000).toISOString();
+    await writeFile(join(ideLogA, "transcript.jsonl"), `${JSON.stringify({ created_at: recentIso, input_tokens: 80_000, output_tokens: 20_000, cache_read_tokens: 0 })}\n`, "utf8");
+
+    const e2eState = {
+      prevModels: [],
+      prevAgyModels: [],
+      agyQuota: { status: "connected", binary: "agy", accountEmail: "family@example.com", buckets: [] },
+      lastAgyQuotaMono: performance.now(),
+      otelOffset: 0,
+      agyFileSizes: new Map(),
+      transcriptCache: new Map(),
+      historyPct: [],
+      stats: { localDropEvents: 0, agyTurns: 0, agyBytes: 0, geminiRequests: 0, geminiTokens: 0 },
+      sync: { status: "local_only", lastSuccessAt: null, lastError: null },
+      telemetryPath: join(e2eAgentDir, "agy-telemetry.json"),
+    };
+    const e2eOpts = {
+      configPath: join(e2eAgentDir, "config.json"),
+      filterLedgerPath: join(e2eAgentDir, "account-filter.json"),
+      member: "Test-Mac",
+      account: "family@example.com",
+      endpoint: "",
+      token: "",
+      otelFile: "",
+      demo: false,
+      agyPaths: { conversationDirs: [], brainDirs: [e2eBrain], orcaSessionRoots: [], metaFiles: [] },
+      agyBinaries: [],
+    };
+    const snap1 = await collectSample(e2eState, e2eOpts);
+    assert.equal(snap1.agyCli.dailyActivity30.find((d) => d.date === todayKey).tokens, 100_000);
+
+    // Switch to personal account & write 40k in a non-hook IDE session
+    e2eState.agyQuota = { status: "connected", binary: "agy", accountEmail: "personal@example.com", buckets: [] };
+    await writeFile(join(ideLogB, "transcript.jsonl"), `${JSON.stringify({ created_at: recentIso, input_tokens: 30_000, output_tokens: 10_000, cache_read_tokens: 0 })}\n`, "utf8");
+    const snap2 = await collectSample(e2eState, e2eOpts);
+    assert.equal(snap2.agyCli.dailyActivity30.find((d) => d.date === todayKey).tokens, 0);
+
+    // Switch back to family account & burn another 15k -> must report 115_000 (NOT 155_000!)
+    e2eState.agyQuota = { status: "connected", binary: "agy", accountEmail: "family@example.com", buckets: [] };
+    await appendFile(join(ideLogA, "transcript.jsonl"), `${JSON.stringify({ created_at: new Date().toISOString(), input_tokens: 10_000, output_tokens: 5_000, cache_read_tokens: 0 })}\n`, "utf8");
+    const snap3 = await collectSample(e2eState, e2eOpts);
+    assert.equal(snap3.agyCli.dailyActivity30.find((d) => d.date === todayKey).tokens, 115_000);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
