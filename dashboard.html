@@ -213,7 +213,16 @@
     .q-fill.crit { background: var(--crimson); }
     .q-reset { font-size: 11.5px; color: var(--ink-tertiary); }
 
-    .chart-svg { width: 100%; height: 205px; display: block; overflow: visible; }
+    .chart-stats {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;
+      margin-bottom: 10px; padding: 7px 12px;
+      border: 1px solid var(--rule); border-radius: 10px; background: var(--panel-alt);
+    }
+    .chart-stat { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+    .chart-stat-k { font-size: 11.5px; font-weight: 600; color: var(--ink-tertiary); flex-shrink: 0; }
+    .chart-stat-v { font-size: 13.5px; font-weight: 800; color: var(--ink); white-space: nowrap; }
+    .chart-stat-v.is-total { color: var(--cobalt); }
+    .chart-svg { width: 100%; height: 185px; display: block; overflow: visible; }
     .chart-bar-group { cursor: pointer; }
     .chart-bar-group:hover .chart-bar { filter: brightness(1.08); }
     .empty-box {
@@ -323,11 +332,16 @@
       </div>
 
       <div class="panel">
-        <div class="panel-head">
-          <h2 class="panel-title" id="chartTitle">本周本机每日活跃会话</h2>
+        <div class="panel-head" style="margin-bottom:10px;">
+          <h2 class="panel-title" id="chartTitle">本周每日 Token 消耗</h2>
           <span class="panel-meta mono" id="chartMeta">—</span>
         </div>
-        <svg class="chart-svg" id="dailyChart" viewBox="0 0 520 205" role="img" aria-label="本机每日活跃趋势"></svg>
+        <div class="chart-stats" id="chartStats">
+          <div class="chart-stat"><span class="chart-stat-k">日均</span><strong class="chart-stat-v mono" id="chartStatAvg">—</strong></div>
+          <div class="chart-stat"><span class="chart-stat-k">峰值</span><strong class="chart-stat-v mono" id="chartStatPeak">—</strong></div>
+          <div class="chart-stat"><span class="chart-stat-k">总计</span><strong class="chart-stat-v is-total mono" id="chartStatTotal">—</strong></div>
+        </div>
+        <svg class="chart-svg" id="dailyChart" viewBox="0 0 520 185" role="img" aria-label="本机每日活跃趋势"></svg>
       </div>
     </section>
 
@@ -399,10 +413,10 @@
     function fmtTokens(value) {
       const n = Number(value || 0);
       if (n <= 0) return "0";
-      if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
-      if (n >= 100_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-      if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-      if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+      if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2).replace(/\.?0+$/, "")}B`;
+      if (n >= 100_000_000) return `${Math.round(n / 1_000_000)}M`;
+      if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+      if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}K`;
       return String(Math.round(n));
     }
 
@@ -602,7 +616,7 @@
 
     function renderChart(points, useTokens) {
       const svg = document.getElementById("dailyChart");
-      const W = 520, H = 205, padL = 46, padR = 12, padT = 24, padB = 26;
+      const W = 520, H = 185, padL = 46, padR = 12, padT = 22, padB = 24;
       const plotW = W - padL - padR;
       const plotH = H - padT - padB;
       const values = points.map((p) => (useTokens ? p.tokens : p.sessions));
@@ -779,10 +793,17 @@
         : `${cycleStartTag} · 今日 ${agy.activeSessionsToday ?? 0} 会话`;
 
       document.getElementById("accountMeta").textContent = ag.accountEmail || agy.accountEmail || snapshot.familyAccount || snapshot.memberName || "本机设备";
-      document.getElementById("chartTitle").textContent = useTokens ? `${periodNoun}每日 Token 消耗` : `${periodNoun}本机每日活跃会话`;
-      document.getElementById("chartMeta").textContent = useTokens
-        ? `${cycleStartTag} · 日均 ${fmtTokens(Math.round(totalTokens / elapsedDays))} · 峰值 ${fmtTokens(peakTokens)}`
-        : `${cycleStartTag} · 日均 ${(totalSessions / elapsedDays).toFixed(1)} 会话 · 峰值 ${peakSessions} 会话`;
+      document.getElementById("chartTitle").textContent = useTokens ? `${periodNoun}每日 Token 消耗` : `${periodNoun}每日活跃会话`;
+      document.getElementById("chartMeta").textContent = cycleStartTag;
+      document.getElementById("chartStatAvg").textContent = useTokens
+        ? fmtTokens(Math.round(totalTokens / elapsedDays))
+        : `${(totalSessions / elapsedDays).toFixed(1)} 会话`;
+      document.getElementById("chartStatPeak").textContent = useTokens
+        ? fmtTokens(peakTokens)
+        : `${peakSessions} 会话`;
+      document.getElementById("chartStatTotal").textContent = useTokens
+        ? fmtTokens(totalTokens)
+        : `${totalSessions} 会话`;
       renderChart(points, useTokens);
 
       const quotaEl = document.getElementById("quotaContainer");

@@ -1558,10 +1558,13 @@ test("v1.3.3 weekly/monthly cycle: computeGeminiWeeklyCycle, minute-level startD
     assert.equal(act.dailyActivity30[0].date, "2026-12-01");
     assert.equal(act.dailyActivity30[30].date, "2026-12-31");
 
-    // 5. dashboard.html uses weekly / monthly segmented controls instead of 7/15/30
+    // 5. dashboard.html uses weekly / monthly segmented controls and 3-column avg/peak/total stat strip
     const html = await readFile(new URL("./dashboard.html", import.meta.url), "utf8");
     assert.match(html, /data-range="week"[^>]*>每周</);
     assert.match(html, /data-range="month"[^>]*>每月</);
+    assert.match(html, /id="chartStatAvg"/);
+    assert.match(html, /id="chartStatPeak"/);
+    assert.match(html, /id="chartStatTotal"/);
     assert.doesNotMatch(html, /data-days="7"/);
     assert.doesNotMatch(html, /data-days="15"/);
     assert.doesNotMatch(html, /data-days="30"/);

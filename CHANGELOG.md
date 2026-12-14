@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.4] - 2026-12-14
+
+### Changed
+- **优化周/月消耗卡片排版**：标题右侧胶囊仅保留简洁周期起点（如 `12-10 22:30 起` / `12-01 起`），下方新增独立三栏指标条整齐展示 **日均 / 峰值 / 总计** 并精简 Token 小数位显示，消除长胶囊拥挤感。
+
 ## [1.3.3] - 2026-12-14
 
 ### Changed
