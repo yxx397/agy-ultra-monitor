@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.5] - 2026-12-14
+
+### Added
+- **多设备独立上报支持（持久化 `deviceId` 设备指纹）**：
+  - 安装器（`install.mjs`）自动在本地目录生成并持久化唯一 `deviceId`（`dev_<32hex>`），并在配对（`/api/family-usage/enroll`）与心跳上报（`/api/family-usage/ingest`）中携带 `deviceId` 与 `deviceName`；
+  - 同一账号可在多台电脑使用同一配对码同时安装，每台电脑获得独立上报令牌互不踢下线，远端管理看板自动合并求和多台电脑消耗；本机 `127.0.0.1:4318` 看板继续专注展示当前电脑本机消耗；
+  - 存量老设备升级到 `v1.3.5` 后自动生成并回填本地 `deviceId`，后续重装可精准复用原设备记录不重复占坑。
+
+### Fixed
+- 修复 `install.mjs --download` 离线引导下载路径引用旧变量 `GITHUB_RAW_BASE` 的问题，统一使用 `GITHUB_RAW_REPO/main`。
+
 ## [1.3.4] - 2026-12-14
 
 ### Changed

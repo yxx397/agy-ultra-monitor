@@ -18,6 +18,34 @@ const GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/yxx397/agy-ultra
 const SEMVER_TAG_RE = /^v?(\d+\.\d+\.\d+)$/i;
 const RAW_PAIRING_KEY_RE = /^famj_[a-zA-Z0-9_-]{20,80}$/;
 const BUNDLED_PAIRING_RE = /^agp_[a-zA-Z0-9_-]{16,512}$/;
+export const DEVICE_ID_RE = /^dev_[a-f0-9]{16,64}$/;
+
+export async function ensurePersistentDeviceId(installDir, existingConfig = null) {
+  const fromConfig = typeof existingConfig?.deviceId === "string" ? existingConfig.deviceId.trim().toLowerCase() : "";
+  if (DEVICE_ID_RE.test(fromConfig)) {
+    return fromConfig;
+  }
+  const filePath = join(installDir, "device-id");
+  try {
+    const fromFile = (await readFile(filePath, "utf8")).trim().toLowerCase();
+    if (DEVICE_ID_RE.test(fromFile)) {
+      return fromFile;
+    }
+  } catch {
+    // Generate a fresh device fingerprint below
+  }
+  const generated = `dev_${randomBytes(16).toString("hex")}`;
+  try {
+    await mkdir(installDir, { recursive: true, mode: 0o700 });
+    await writeFile(filePath, `${generated}\n`, "utf8");
+    if (process.platform !== "win32") {
+      await chmod(filePath, 0o600);
+    }
+  } catch {
+    // Non-fatal in read-only test dirs
+  }
+  return generated;
+}
 
 export function resolveServerOrigin(rawServer) {
   const value = String(rawServer || "").trim();
@@ -229,8 +257,7 @@ async function installRuntimeFiles(installDir, serverOrigin, forceDownload) {
       }
     }
     if (!copiedLocal) {
-      const urls = [`${GITHUB_RAW_BASE}/${file}`];
-      if (serverOrigin) urls.push(`${serverOrigin}/family-agent/${file}`);
+      const urls = [`${GITHUB_RAW_REPO}/main/${file}`];
       let downloaded = false;
       let lastErr = "";
       for (const url of urls) {
@@ -303,7 +330,7 @@ async function enrollWithGroupKey(serverOrigin, joinToken, payload) {
   if (!res.ok || !data?.token) {
     if (res.status === 401) throw new Error("配对码无效或已停用，请向管理员重新获取");
     if (res.status === 403) throw new Error("该设备或账号已被管理员停用");
-    if (res.status === 409) throw new Error("家庭组成员数量已达上限（最多 12 人），请联系管理员清理后再试");
+    if (res.status === 409) throw new Error("家庭组成员数或该账号绑定设备数已达上限，请联系管理员清理后再试");
     const msg = data?.error || text || `HTTP ${res.status}`;
     throw new Error(`配对失败 (${res.status}): ${msg}`);
   }
@@ -644,8 +671,9 @@ export async function runInstaller(opts = parseInstallArgs(), helpers = {}) {
 
   const savedAccount = typeof existingConfig?.account === "string" ? existingConfig.account.trim().toLowerCase() : "";
   const detectedEmail = opts.account || savedAccount || await detectLocalAccount(join(opts.dir, "probe.mjs"), opts.dir);
+  const deviceId = await ensurePersistentDeviceId(opts.dir, existingConfig);
   const cleanHost = os.hostname().replace(/\.local$/i, "").replace(/[\0\r\n]+/g, " ").trim();
-  const rawDeviceName = opts.member || (canReuseExisting && typeof existingConfig?.member === "string" && existingConfig.member.trim()) || cleanHost || "本机设备";
+  const rawDeviceName = opts.member || (canReuseExisting && typeof existingConfig?.deviceName === "string" && existingConfig.deviceName.trim()) || (canReuseExisting && typeof existingConfig?.member === "string" && existingConfig.member.trim()) || cleanHost || "本机设备";
   const deviceName = rawDeviceName.replace(/[\0\r\n]+/g, " ").trim().slice(0, 60) || "本机设备";
 
   let token = isLocalOnly ? "" : (opts.memberToken || (canReuseExisting ? existingConfig.token.trim() : ""));
@@ -653,6 +681,7 @@ export async function runInstaller(opts = parseInstallArgs(), helpers = {}) {
   if (!isLocalOnly && !token) {
     const enrolled = await enrollWithGroupKey(effectiveServer, effectiveJoinToken, {
       deviceName,
+      deviceId,
       accountEmail: detectedEmail || null,
       platform: `${process.platform}/${process.arch}`,
     });
@@ -671,6 +700,8 @@ export async function runInstaller(opts = parseInstallArgs(), helpers = {}) {
       endpoint: isLocalOnly ? "" : `${effectiveServer}/api/family-usage/ingest`,
       token,
       member: remark,
+      deviceId,
+      deviceName,
       account: detectedEmail || "",
       ...(repoDir ? { repoDir } : {}),
       installedAt: existingConfig?.installedAt || new Date().toISOString(),

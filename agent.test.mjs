@@ -24,7 +24,7 @@ import {
   sumTokensOnDaySince,
 } from "./probe.mjs";
 import { buildIdempotencyKey, checkRemoteVersion, collectSample, compareSemver, getCalibratedNowIso, isAllowedLoopbackHost, overlayLiveHookTelemetry, parseArgs, parseServerTimeMs, readLocalVersion, resolveIngestEndpoint, runAutoUpdateCheck, runWithWatchdog, startUiServer, sumHookRecentMinutesOnDaySince } from "./agent.mjs";
-import { assertSafeInstallDir, buildLaunchdPlist, buildSystemdService, buildWindowsVbs, configureAgyStatuslineHook, decodePairingCode, encodePairingCode, isValidPairingCodeFormat, normalizePairingCode, pickSafeProxyEnv, resolveServerOrigin, restoreAgyStatuslineHook, runInstaller, runSelfUpgrade, syncRepoBeforeInstall } from "./install.mjs";
+import { assertSafeInstallDir, buildLaunchdPlist, buildSystemdService, buildWindowsVbs, configureAgyStatuslineHook, decodePairingCode, DEVICE_ID_RE, encodePairingCode, ensurePersistentDeviceId, isValidPairingCodeFormat, normalizePairingCode, pickSafeProxyEnv, resolveServerOrigin, restoreAgyStatuslineHook, runInstaller, runSelfUpgrade, syncRepoBeforeInstall } from "./install.mjs";
 import { isSafeUpstreamFile, recordStatuslinePayload } from "./statusline-hook.mjs";
 
 test("parseProcessLine extracts pid, csrf_token and hinted port", () => {
@@ -1568,6 +1568,107 @@ test("v1.3.3 weekly/monthly cycle: computeGeminiWeeklyCycle, minute-level startD
     assert.doesNotMatch(html, /data-days="7"/);
     assert.doesNotMatch(html, /data-days="15"/);
     assert.doesNotMatch(html, /data-days="30"/);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v1.3.5 multi-device fingerprint: persistent deviceId survives reinstall and is sent in enroll & ingest payloads", async () => {
+  const tmpDir = await mkdtemp(join(os.tmpdir(), "agy-mon-devid-"));
+  try {
+    const id1 = await ensurePersistentDeviceId(tmpDir, null);
+    assert.match(id1, DEVICE_ID_RE);
+    const id2 = await ensurePersistentDeviceId(tmpDir, null);
+    assert.equal(id2, id1);
+    const idFromCfg = await ensurePersistentDeviceId(tmpDir, { deviceId: "dev_0123456789abcdef0123456789abcdef" });
+    assert.equal(idFromCfg, "dev_0123456789abcdef0123456789abcdef");
+
+    // Mock local HTTP server to capture enroll payload with deviceId
+    let capturedEnroll = null;
+    const srv = createServer(async (req, res) => {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (req.url === "/api/family-usage/enroll") {
+        capturedEnroll = body;
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          member: { id: "m-1", remark: "Alice · MacBook", accountEmailMasked: "alice@example.com", channel: "agy" },
+          token: "fqa_test_device_token_123456789012345678901234",
+          reused: false,
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const port = srv.address().port;
+    const installDir = join(tmpDir, "inst");
+    try {
+      const pairingCode = encodePairingCode(`http://127.0.0.1:${port}`, "famj_12345678901234567890123456789012");
+      await runInstaller({
+        server: "",
+        joinToken: pairingCode,
+        memberToken: "",
+        member: "Work-MacBook",
+        account: "alice@example.com",
+        dir: installDir,
+        localOnly: false,
+        noAutostart: true,
+        forceDownload: false,
+        uninstall: false,
+        noUpdate: true,
+      });
+      assert.ok(capturedEnroll);
+      assert.equal(capturedEnroll.deviceName, "Work-MacBook");
+      assert.match(capturedEnroll.deviceId, DEVICE_ID_RE);
+
+      const savedCfg = JSON.parse(await readFile(join(installDir, "config.json"), "utf8"));
+      assert.equal(savedCfg.deviceId, capturedEnroll.deviceId);
+      assert.equal(savedCfg.deviceName, "Work-MacBook");
+
+      // collectSample forwards deviceId & deviceName in ingest payload and isolates idempotencyKey by deviceId
+      let capturedIngest = null;
+      const state = {
+        prevModels: [],
+        prevAgyModels: [],
+        agyQuota: { status: "unavailable", binary: null, buckets: [] },
+        lastAgyQuotaMono: performance.now(),
+        otelOffset: 0,
+        agyFileSizes: new Map(),
+        transcriptCache: new Map(),
+        historyPct: [],
+        stats: { localDropEvents: 0, agyTurns: 0, agyBytes: 0, geminiRequests: 0, geminiTokens: 0 },
+        sync: { status: "pending", lastSuccessAt: null, lastError: null },
+        telemetryPath: join(tmpDir, "missing-telemetry.json"),
+      };
+      await collectSample(state, {
+        member: "Alice · MacBook",
+        deviceName: "Work-MacBook",
+        deviceId: savedCfg.deviceId,
+        account: "alice@example.com",
+        endpoint: "https://dashboard.example.com/api/family-usage/ingest",
+        token: "fqa_test_device_token_123456789012345678901234",
+        otelFile: "",
+        demo: false,
+        agyPaths: { conversationDirs: [], brainDirs: [], orcaSessionRoots: [], metaFiles: [] },
+        agyBinaries: [],
+        fetchImpl: async (_url, init) => {
+          capturedIngest = JSON.parse(init.body);
+          return new Response(JSON.stringify({ accepted: true, duplicate: false, stale: false, serverTime: new Date().toISOString() }), { status: 200 });
+        },
+      });
+      assert.ok(capturedIngest);
+      assert.equal(capturedIngest.deviceId, savedCfg.deviceId);
+      assert.equal(capturedIngest.deviceName, "Work-MacBook");
+      assert.notEqual(
+        buildIdempotencyKey("dev_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "2026-12-14T12:00:00Z", "d"),
+        buildIdempotencyKey("dev_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "2026-12-14T12:00:00Z", "d"),
+      );
+    } finally {
+      srv.close();
+    }
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

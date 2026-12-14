@@ -18,7 +18,7 @@ import {
   readGeminiTelemetryDelta,
   sumTokensOnDaySince,
 } from "./probe.mjs";
-import { runSelfUpgrade, runUninstaller, scheduleAgentRestart } from "./install.mjs";
+import { DEVICE_ID_RE, ensurePersistentDeviceId, runSelfUpgrade, runUninstaller, scheduleAgentRestart } from "./install.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const GITHUB_VERSION_URL = "https://raw.githubusercontent.com/yxx397/agy-ultra-monitor/main/version.json";
@@ -298,9 +298,13 @@ export function parseArgs(argv = process.argv.slice(2), configOverride) {
   const savedEndpoint = resolveIngestEndpoint(saved.endpoint || saved.server || "");
   const envEndpoint = resolveIngestEndpoint(process.env.AGY_MONITOR_INGEST_ENDPOINT || process.env.AGY_MONITOR_SERVER || "");
 
+  const cleanHost = os.hostname().replace(/\.local$/i, "").replace(/[\0\r\n]+/g, " ").trim() || "本机设备";
+  const savedDeviceId = typeof saved.deviceId === "string" ? saved.deviceId.trim().toLowerCase() : "";
   const opts = {
     configPath,
-    member: process.env.AGY_MONITOR_MEMBER || saved.member || os.hostname(),
+    member: process.env.AGY_MONITOR_MEMBER || saved.member || cleanHost,
+    deviceName: (typeof saved.deviceName === "string" && saved.deviceName.trim()) || cleanHost,
+    deviceId: DEVICE_ID_RE.test(savedDeviceId) ? savedDeviceId : "",
     account: (process.env.AGY_MONITOR_ACCOUNT || saved.account || "").trim().toLowerCase(),
     endpoint: envEndpoint || savedEndpoint || "",
     token: process.env.AGY_MONITOR_TOKEN || saved.token || "",
@@ -532,6 +536,10 @@ export async function collectSample(state, opts) {
 
   const snapshot = {
     memberName: sanitizeSafeText(opts.member, 80, "device"),
+    deviceName: sanitizeSafeText(opts.deviceName || opts.member, 60, "device"),
+    deviceId: DEVICE_ID_RE.test(String(opts.deviceId || "").trim().toLowerCase())
+      ? String(opts.deviceId).trim().toLowerCase()
+      : null,
     familyAccount: opts.account || antigravity.accountEmail || agyCli.accountEmail || null,
     platform: sanitizeSafeText(`${process.platform}/${process.arch}`, 40, "unknown"),
     agentVersion: parseSemverTag(opts.runningVersion) || readLocalVersion(),
@@ -591,11 +599,13 @@ async function pushRemoteSnapshot(endpoint, token, snapshot, intervalDelta) {
   const otelDigest = `${intervalDelta.geminiRequestsDelta}:${intervalDelta.geminiTokensDelta}`;
   const payload = {
     memberName: snapshot.memberName,
+    ...(snapshot.deviceName ? { deviceName: snapshot.deviceName } : {}),
+    ...(snapshot.deviceId ? { deviceId: snapshot.deviceId } : {}),
     familyAccount: snapshot.familyAccount,
     platform: snapshot.platform,
     agentVersion: snapshot.agentVersion,
     reportedAt: snapshot.updatedAt,
-    idempotencyKey: buildIdempotencyKey(snapshot.memberName, snapshot.updatedAt, `${snapshot.agentVersion || ""}|${modelsDigest}|${agyDigest}|${otelDigest}`),
+    idempotencyKey: buildIdempotencyKey(snapshot.deviceId || snapshot.memberName, snapshot.updatedAt, `${snapshot.agentVersion || ""}|${modelsDigest}|${agyDigest}|${otelDigest}`),
     antigravity: {
       status: snapshot.antigravity.status,
       accountEmail: snapshot.antigravity.accountEmail,
@@ -993,6 +1003,20 @@ async function main() {
   if (!opts.demo) {
     await mkdir(installDir, { recursive: true, mode: 0o700 }).catch(() => {});
     try { writeFileSync(pidPath, `${process.pid}\n`, { encoding: "utf8", mode: 0o600 }); } catch { /* ignore */ }
+    if (!opts.deviceId) {
+      const savedCfg = loadSavedConfig(opts.configPath);
+      const ensuredId = await ensurePersistentDeviceId(installDir, savedCfg);
+      opts.deviceId = ensuredId;
+      if (savedCfg && Object.keys(savedCfg).length > 0 && savedCfg.deviceId !== ensuredId) {
+        try {
+          writeFileSync(
+            opts.configPath,
+            JSON.stringify({ ...savedCfg, deviceId: ensuredId, ...(savedCfg.deviceName ? {} : { deviceName: opts.deviceName }) }, null, 2),
+            { encoding: "utf8", mode: 0o600 },
+          );
+        } catch { /* ignore */ }
+      }
+    }
   }
 
   const closeUiServer = () => new Promise((resolveClose) => {
