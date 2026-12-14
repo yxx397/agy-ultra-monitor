@@ -283,9 +283,8 @@
       <h1 class="page-title">Google AI Ultra 20× 本机配额与同步状态</h1>
       <div class="controls">
         <div class="seg-group" id="rangeGroup" role="group" aria-label="统计周期">
-          <button class="seg-btn active" data-days="7" type="button">近 7 天</button>
-          <button class="seg-btn" data-days="15" type="button">近 15 天</button>
-          <button class="seg-btn" data-days="30" type="button">近 30 天</button>
+          <button class="seg-btn active" data-range="week" type="button">每周</button>
+          <button class="seg-btn" data-range="month" type="button">每月</button>
         </div>
         <button class="btn-ghost" id="metricToggleBtn" type="button">显示：已用 % ⇅</button>
       </div>
@@ -308,7 +307,7 @@
         <span class="summary-sub" id="sumQuotasSub">—</span>
       </button>
       <button class="summary-cell" type="button" data-card="activity" aria-pressed="false">
-        <span class="summary-k" id="sumActivityLabel">近 7 天本机活跃</span>
+        <span class="summary-k" id="sumActivityLabel">本周本机活跃</span>
         <span class="summary-v mono" id="sumActivity">—</span>
         <span class="summary-sub mono" id="sumActivitySub">—</span>
       </button>
@@ -325,7 +324,7 @@
 
       <div class="panel">
         <div class="panel-head">
-          <h2 class="panel-title" id="chartTitle">近 7 天本机每日活跃会话</h2>
+          <h2 class="panel-title" id="chartTitle">本周本机每日活跃会话</h2>
           <span class="panel-meta mono" id="chartMeta">—</span>
         </div>
         <svg class="chart-svg" id="dailyChart" viewBox="0 0 520 205" role="img" aria-label="本机每日活跃趋势"></svg>
@@ -379,7 +378,7 @@
 
   <script>
     let snapshot = null;
-    let rangeDays = 7;
+    let rangeMode = "week";
     let metricMode = "used";
     let isUpgrading = false;
     let isCheckingUpdate = false;
@@ -414,6 +413,120 @@
       day: "2-digit",
     });
 
+    const cnDateTimeFmt = new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "Asia/Shanghai",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+
+    function fmtCnMdHm(iso) {
+      if (!iso) return "—";
+      const ts = Date.parse(iso);
+      if (!Number.isFinite(ts)) return "—";
+      const parts = cnDateTimeFmt.formatToParts(new Date(ts));
+      const pick = (t) => parts.find((p) => p.type === t)?.value || "";
+      return `${pick("month")}-${pick("day")} ${pick("hour")}:${pick("minute")}`;
+    }
+
+    function fmtWeeklyCycleSpan(resetIso) {
+      if (!resetIso) return "";
+      const resetMs = Date.parse(resetIso);
+      if (!Number.isFinite(resetMs)) return "";
+      const startIso = new Date(resetMs - 7 * 86400_000).toISOString();
+      return `周期 ${fmtCnMdHm(startIso)} ～ ${fmtCnMdHm(resetIso)}`;
+    }
+
+    function listDateKeysBetween(startKey, endKey) {
+      const [sy, sm, sd] = startKey.split("-").map(Number);
+      const [ey, em, ed] = endKey.split("-").map(Number);
+      const startUtc = Date.UTC(sy, sm - 1, sd);
+      const endUtc = Date.UTC(ey, em - 1, ed);
+      const out = [];
+      for (let t = startUtc; t <= endUtc; t += 86400_000) {
+        out.push(new Date(t).toISOString().slice(0, 10));
+      }
+      return out.length > 0 ? out : [endKey];
+    }
+
+    function getBeijingMondayKey(todayKey) {
+      const [y, m, d] = todayKey.split("-").map(Number);
+      const utc = Date.UTC(y, m - 1, d);
+      const dow = new Date(utc).getUTCDay(); // 0=Sun..6=Sat
+      const offsetFromMonday = (dow + 6) % 7;
+      return new Date(utc - offsetFromMonday * 86400_000).toISOString().slice(0, 10);
+    }
+
+    function resolveWeeklyCycle(quotas, serverWeeklyCycle) {
+      const nowMs = Date.now();
+      const todayKey = cnDateFmt.format(new Date(nowMs));
+      if (serverWeeklyCycle && typeof serverWeeklyCycle.resetAt === "string" && typeof serverWeeklyCycle.startAt === "string") {
+        const resetMs = Date.parse(serverWeeklyCycle.resetAt);
+        const startMs = Date.parse(serverWeeklyCycle.startAt);
+        if (Number.isFinite(resetMs) && Number.isFinite(startMs) && resetMs > nowMs && resetMs <= nowMs + 8 * 86400_000) {
+          return {
+            source: "gemini",
+            startAt: serverWeeklyCycle.startAt,
+            resetAt: serverWeeklyCycle.resetAt,
+            startDate: serverWeeklyCycle.startDate || cnDateFmt.format(new Date(startMs)),
+            startDayTokens: typeof serverWeeklyCycle.startDayTokens === "number" ? serverWeeklyCycle.startDayTokens : null,
+            startLabel: `${fmtCnMdHm(serverWeeklyCycle.startAt)} 起`,
+          };
+        }
+      }
+      const weeklyQ = (quotas || []).find((q) => q.modelId === "gemini-weekly" || (q.window === "weekly" && /gemini/i.test(q.label || "")));
+      const resetMs = weeklyQ?.resetAt ? Date.parse(weeklyQ.resetAt) : Number.NaN;
+      if (Number.isFinite(resetMs) && resetMs > nowMs && resetMs <= nowMs + 8 * 86400_000) {
+        const startMs = resetMs - 7 * 86400_000;
+        const startAt = new Date(startMs).toISOString();
+        return {
+          source: "gemini",
+          startAt,
+          resetAt: new Date(resetMs).toISOString(),
+          startDate: cnDateFmt.format(new Date(startMs)),
+          startDayTokens: null,
+          startLabel: `${fmtCnMdHm(startAt)} 起`,
+        };
+      }
+      const mondayKey = getBeijingMondayKey(todayKey);
+      return {
+        source: "calendar_week",
+        startAt: null,
+        resetAt: null,
+        startDate: mondayKey,
+        startDayTokens: null,
+        startLabel: `${mondayKey.slice(5)} 起（自然周）`,
+      };
+    }
+
+    function buildCycleWindow(daily30, mode, weeklyCycle) {
+      const map = new Map((daily30 || []).map((d) => [d.date, d]));
+      const todayKey = cnDateFmt.format(new Date());
+      let startKey = mode === "month" ? `${todayKey.slice(0, 7)}-01` : weeklyCycle.startDate;
+      if (startKey > todayKey) startKey = todayKey;
+      const keys = listDateKeysBetween(startKey, todayKey);
+      return keys.map((key) => {
+        const found = map.get(key);
+        let tokens = Number(found?.tokens ?? 0);
+        if (
+          mode === "week"
+          && weeklyCycle.source === "gemini"
+          && key === weeklyCycle.startDate
+          && typeof weeklyCycle.startDayTokens === "number"
+        ) {
+          tokens = weeklyCycle.startDayTokens;
+        }
+        return {
+          fullDate: key,
+          date: key.slice(5),
+          sessions: Number(found?.sessions ?? 0),
+          tokens,
+        };
+      });
+    }
+
     function fmtAgo(iso) {
       if (!iso) return "尚未同步";
       const ts = Date.parse(iso);
@@ -436,23 +549,6 @@
       if (d > 0) return `${d}天 ${h}小时后重置`;
       if (h > 0) return `${h}小时 ${m}分钟后重置`;
       return `${m}分钟后重置`;
-    }
-
-    function buildDailyWindow(daily30, days) {
-      const map = new Map((daily30 || []).map((d) => [d.date, d]));
-      const out = [];
-      const now = new Date();
-      for (let i = days - 1; i >= 0; i -= 1) {
-        const dt = new Date(now.getTime() - i * 86400_000);
-        const key = cnDateFmt.format(dt);
-        const found = map.get(key);
-        out.push({
-          date: key.slice(5),
-          sessions: Number(found?.sessions ?? 0),
-          tokens: Number(found?.tokens ?? 0),
-        });
-      }
-      return out;
     }
 
     function fmtTokenBarM(value) {
@@ -556,9 +652,9 @@
         html += `<g class="chart-bar-group"><title>${tip}</title>`;
         html += `<rect class="chart-bar" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${val > 0 ? "url(#airyBarGrad)" : "#e2e8f0"}" />`;
 
-        // Value label above bar: always show every day for 7d; show non-overlapping positive bars + peak for 15d/30d
+        // Value label above bar: always show every day for <= 8d (covers full 7-day cycle spanning 8 dates); dense ranges show peak + non-overlapping bars
         let showValLabel = false;
-        if (points.length <= 7) {
+        if (points.length <= 8) {
           showValLabel = true;
         } else if (val > 0 && (idx === peakIdx || cx - lastValLabelX >= 34)) {
           showValLabel = true;
@@ -566,10 +662,13 @@
         if (showValLabel) {
           lastValLabelX = cx;
           const labelY = Math.max(12, y - 5);
-          html += `<text x="${cx.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" fill="${val > 0 ? "#1d4ed8" : "#94a3b8"}" font-size="${points.length <= 7 ? "10.5" : "9.5"}" font-weight="${val > 0 ? "700" : "500"}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">${valLabel}</text>`;
+          html += `<text x="${cx.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="middle" fill="${val > 0 ? "#1d4ed8" : "#94a3b8"}" font-size="${points.length <= 8 ? "10.5" : "9.5"}" font-weight="${val > 0 ? "700" : "500"}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">${valLabel}</text>`;
         }
 
-        const showDateLabel = points.length <= 7 || idx % (points.length === 15 ? 3 : 5) === 0 || idx === points.length - 1;
+        const stride = points.length <= 16 ? 3 : 5;
+        const showDateLabel = points.length <= 8
+          || (idx % stride === 0 && points.length - 1 - idx >= 2)
+          || idx === points.length - 1;
         if (showDateLabel) {
           html += `<text x="${cx.toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#64748b" font-size="10.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace">${p.date}</text>`;
         }
@@ -661,23 +760,29 @@
       document.getElementById("sumQuotas").textContent = quotas.length ? `${available} / ${quotas.length}` : "—";
       document.getElementById("sumQuotasSub").textContent = quotas.length ? "未触顶窗口数量" : "待运行 agy 或 IDE 后探测";
 
-      const points = buildDailyWindow(agy.dailyActivity30, rangeDays);
+      const weeklyCycle = resolveWeeklyCycle(quotas, agy.weeklyCycle);
+      const points = buildCycleWindow(agy.dailyActivity30, rangeMode, weeklyCycle);
+      const elapsedDays = Math.max(1, points.length);
       const totalSessions = points.reduce((s, p) => s + p.sessions, 0);
       const totalTokens = points.reduce((s, p) => s + p.tokens, 0);
       const useTokens = totalTokens > 0;
       const peakSessions = Math.max(0, ...points.map((p) => p.sessions));
       const peakTokens = Math.max(0, ...points.map((p) => p.tokens));
-      document.getElementById("sumActivityLabel").textContent = useTokens ? `近 ${rangeDays} 天消耗 Token` : `近 ${rangeDays} 天本机活跃`;
+      const periodNoun = rangeMode === "month" ? "本月" : "本周";
+      const cycleStartTag = rangeMode === "month"
+        ? `${points[0]?.date || "01"} 起`
+        : weeklyCycle.startLabel;
+      document.getElementById("sumActivityLabel").textContent = useTokens ? `${periodNoun}消耗 Token` : `${periodNoun}本机活跃`;
       document.getElementById("sumActivity").textContent = useTokens ? fmtTokens(totalTokens) : `${totalSessions} 会话`;
       document.getElementById("sumActivitySub").textContent = useTokens
-        ? `共 ${totalSessions} 会话 · 今日 ${agy.activeSessionsToday ?? 0} 会话`
-        : `今日 ${agy.activeSessionsToday ?? 0} 会话 · agy 交互后自动记 Token`;
+        ? `${cycleStartTag} · 共 ${totalSessions} 会话`
+        : `${cycleStartTag} · 今日 ${agy.activeSessionsToday ?? 0} 会话`;
 
       document.getElementById("accountMeta").textContent = ag.accountEmail || agy.accountEmail || snapshot.familyAccount || snapshot.memberName || "本机设备";
-      document.getElementById("chartTitle").textContent = useTokens ? `近 ${rangeDays} 天每日 Token 消耗` : `近 ${rangeDays} 天本机每日活跃会话`;
+      document.getElementById("chartTitle").textContent = useTokens ? `${periodNoun}每日 Token 消耗` : `${periodNoun}本机每日活跃会话`;
       document.getElementById("chartMeta").textContent = useTokens
-        ? `日均 ${fmtTokens(Math.round(totalTokens / rangeDays))} · 峰值 ${fmtTokens(peakTokens)}`
-        : `日均 ${(totalSessions / rangeDays).toFixed(1)} 会话 · 峰值 ${peakSessions} 会话`;
+        ? `${cycleStartTag} · 日均 ${fmtTokens(Math.round(totalTokens / elapsedDays))} · 峰值 ${fmtTokens(peakTokens)}`
+        : `${cycleStartTag} · 日均 ${(totalSessions / elapsedDays).toFixed(1)} 会话 · 峰值 ${peakSessions} 会话`;
       renderChart(points, useTokens);
 
       const quotaEl = document.getElementById("quotaContainer");
@@ -712,6 +817,8 @@
           const valCls = used >= 95 ? "crit" : "";
           const qId = String(q.modelId || q.label || "");
           const isSel = selectedQuotaId === qId;
+          const isWeeklyCard = q.modelId === "gemini-weekly" || (q.window === "weekly" && /gemini/i.test(q.label || ""));
+          const cycleSpanText = isWeeklyCard && q.resetAt ? fmtWeeklyCycleSpan(q.resetAt) : "";
           return `
             <button type="button" class="q-item${isSel ? " is-selected" : ""}" data-quota-id="${escapeHtml(qId)}" aria-pressed="${isSel ? "true" : "false"}">
               <div class="q-top">
@@ -720,6 +827,7 @@
               </div>
               <div class="q-track"><div class="q-fill ${barCls}" style="width:${Math.max(0, Math.min(100, val))}%"></div></div>
               <div class="q-reset">${escapeHtml(fmtReset(q.resetAt, used))}</div>
+              ${cycleSpanText ? `<div class="q-reset mono" style="margin-top:2px;">${escapeHtml(cycleSpanText)}</div>` : ""}
             </button>
           `;
         }).join("")}</div>`;
@@ -759,7 +867,7 @@
       btn.addEventListener("click", () => {
         document.querySelectorAll("#rangeGroup .seg-btn").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
-        rangeDays = Number(btn.getAttribute("data-days"));
+        rangeMode = btn.getAttribute("data-range") === "month" ? "month" : "week";
         render();
       });
     });

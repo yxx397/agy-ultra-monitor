@@ -539,7 +539,7 @@ function buildBeijingDateKeys(days, now = new Date()) {
 
 // Metadata-only probe (stat size & mtimeMs); never reads conversation contents or credentials.
 export async function probeAgyCliActivity(paths = defaultAgyStatePaths(), prevSizes = new Map(), now = new Date()) {
-  const { todayKey, keys } = buildBeijingDateKeys(30, now);
+  const { todayKey, keys } = buildBeijingDateKeys(31, now);
   const dailyMap = new Map();
   for (const key of keys) {
     dailyMap.set(key, { date: key, sessions: 0, bytes: 0 });
@@ -1012,7 +1012,10 @@ function readAntigravityDbRowsViaNative(dbPath, DatabaseSync) {
   }
 }
 
-export async function parseAntigravitySqliteDb(dbPath, { sessionId = null, cutoffKey = "", sqliteMod = undefined } = {}) {
+export async function parseAntigravitySqliteDb(
+  dbPath,
+  { sessionId = null, cutoffKey = "", minuteCutoffKey = "", minutesOut = null, sqliteMod = undefined } = {},
+) {
   const mod = sqliteMod !== undefined ? sqliteMod : await loadNodeSqlite();
   const rows = mod?.DatabaseSync
     ? readAntigravityDbRowsViaNative(dbPath, mod.DatabaseSync)
@@ -1129,8 +1132,53 @@ export async function parseAntigravitySqliteDb(dbPath, { sessionId = null, cutof
     bucket.freshTokens += fresh;
     bucket.cacheReadTokens += cacheRead;
     daily[dayKey] = bucket;
+    if (minutesOut && (!minuteCutoffKey || dayKey >= minuteCutoffKey)) {
+      const minKey = String(Math.floor(ev.timestampMs / 60_000));
+      const dayMins = minutesOut[dayKey] || (minutesOut[dayKey] = {});
+      dayMins[minKey] = (dayMins[minKey] || 0) + total;
+    }
   }
   return daily;
+}
+
+const WEEKLY_WINDOW_MS = 7 * 86_400_000;
+const MAX_FUTURE_RESET_MS = 8 * 86_400_000;
+
+export function computeGeminiWeeklyCycle(quotas = [], now = new Date()) {
+  const list = Array.isArray(quotas) ? quotas : [];
+  const weeklyQ = list.find((q) => (
+    q && (q.modelId === "gemini-weekly" || (q.window === "weekly" && /gemini/i.test(`${q.groupName || ""} ${q.label || ""} ${q.modelId || ""}`)))
+  ));
+  if (!weeklyQ || typeof weeklyQ.resetAt !== "string") return null;
+  const resetMs = Date.parse(weeklyQ.resetAt);
+  const nowMs = now instanceof Date ? now.getTime() : Date.now();
+  if (!Number.isFinite(resetMs) || resetMs <= nowMs || resetMs > nowMs + MAX_FUTURE_RESET_MS) {
+    return null;
+  }
+  const startMs = resetMs - WEEKLY_WINDOW_MS;
+  return {
+    startAt: new Date(startMs).toISOString(),
+    resetAt: new Date(resetMs).toISOString(),
+    startDate: formatBeijingDateKey(new Date(startMs)),
+    startMs,
+    resetMs,
+  };
+}
+
+export function sumTokensOnDaySince(minutesByDay, dayKey, startMs) {
+  if (!minutesByDay || typeof minutesByDay !== "object" || !dayKey || !Number.isFinite(startMs)) return 0;
+  const dayMins = minutesByDay[dayKey];
+  if (!dayMins || typeof dayMins !== "object") return 0;
+  const startMinute = Math.floor(startMs / 60_000);
+  let sum = 0;
+  for (const [minKey, tok] of Object.entries(dayMins)) {
+    const m = Number(minKey);
+    const v = Number(tok);
+    if (Number.isFinite(m) && m >= startMinute && Number.isFinite(v) && v > 0) {
+      sum += v;
+    }
+  }
+  return Math.round(sum);
 }
 
 // Extracts ONLY numeric token counters (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens)
@@ -1146,6 +1194,7 @@ export async function probeAgyTranscriptTokens(
   const allConvDirs = [...(paths.conversationDirs || []), ...orcaConvDirs];
   const cutoffMs = now.getTime() - 35 * 86_400_000;
   const cutoffKey = formatBeijingDateKey(new Date(now.getTime() - 34 * 86_400_000));
+  const minuteCutoffKey = formatBeijingDateKey(new Date(now.getTime() - 9 * 86_400_000));
 
   // Deduplicate transcript.jsonl by conversation directory ID in case mirrored dirs exist
   const filesByConvId = new Map();
@@ -1215,16 +1264,30 @@ export async function probeAgyTranscriptTokens(
     }
     return out;
   };
+  const cloneMinutesByDay = (src) => {
+    const out = {};
+    for (const [dayKey, dayMins] of Object.entries(src || {})) {
+      if (dayKey < minuteCutoffKey || !dayMins || typeof dayMins !== "object") continue;
+      out[dayKey] = { ...dayMins };
+    }
+    return out;
+  };
 
   const nextCache = new Map();
   // Merge transcript.jsonl and .db per conversation ID so sessions having both (CLI / Orca) are never double-counted
   const perConvDaily = new Map();
-  const mergeConvDaily = (convId, srcDaily) => {
+  const perConvMinutes = new Map();
+  const mergeConvDaily = (convId, srcDaily, srcMinutes) => {
     if (!srcDaily) return;
     let target = perConvDaily.get(convId);
     if (!target) {
       target = {};
       perConvDaily.set(convId, target);
+    }
+    let targetMin = perConvMinutes.get(convId);
+    if (!targetMin) {
+      targetMin = {};
+      perConvMinutes.set(convId, targetMin);
     }
     for (const [dayKey, entry] of Object.entries(srcDaily)) {
       if (dayKey < cutoffKey || entry.totalTokens <= 0) continue;
@@ -1235,22 +1298,29 @@ export async function probeAgyTranscriptTokens(
           freshTokens: entry.freshTokens,
           cacheReadTokens: entry.cacheReadTokens,
         };
+        if (dayKey >= minuteCutoffKey) {
+          targetMin[dayKey] = srcMinutes?.[dayKey] ? { ...srcMinutes[dayKey] } : null;
+        }
       }
     }
   };
 
   for (const [convId, fileInfo] of filesByConvId.entries()) {
     const cached = cache instanceof Map ? cache.get(fileInfo.path) : null;
+    const hasCachedMinutes = Boolean(cached && cached.minutesByDay && typeof cached.minutesByDay === "object");
     let fileDaily = null;
+    let fileMinutes = null;
     let consumedOffset = 0;
 
-    if (cached && cached.mtimeMs === fileInfo.mtimeMs && cached.size === fileInfo.size) {
+    if (cached && hasCachedMinutes && cached.mtimeMs === fileInfo.mtimeMs && cached.size === fileInfo.size) {
       fileDaily = cached.daily;
+      fileMinutes = cached.minutesByDay;
       consumedOffset = cached.offset ?? fileInfo.size;
     } else {
-      const canReadIncremental = Boolean(cached && typeof cached.offset === "number" && cached.offset > 0 && fileInfo.size >= cached.offset);
+      const canReadIncremental = Boolean(cached && hasCachedMinutes && typeof cached.offset === "number" && cached.offset > 0 && fileInfo.size >= cached.offset);
       const startOffset = canReadIncremental ? cached.offset : 0;
       fileDaily = canReadIncremental ? cloneDaily(cached.daily) : {};
+      fileMinutes = canReadIncremental ? cloneMinutesByDay(cached.minutesByDay) : {};
       consumedOffset = startOffset;
 
       try {
@@ -1287,6 +1357,11 @@ export async function probeAgyTranscriptTokens(
                 bucket.freshTokens += safeInp + safeOut;
                 bucket.cacheReadTokens += safeCache;
                 fileDaily[dayKey] = bucket;
+                if (dayKey >= minuteCutoffKey) {
+                  const minKey = String(Math.floor(dt.getTime() / 60_000));
+                  const dayMins = fileMinutes[dayKey] || (fileMinutes[dayKey] = {});
+                  dayMins[minKey] = (dayMins[minKey] || 0) + total;
+                }
               } catch {
                 // Ignore malformed JSONL line
               }
@@ -1315,6 +1390,11 @@ export async function probeAgyTranscriptTokens(
                     bucket.freshTokens += safeInp + safeOut;
                     bucket.cacheReadTokens += safeCache;
                     fileDaily[dayKey] = bucket;
+                    if (dayKey >= minuteCutoffKey) {
+                      const minKey = String(Math.floor(dt.getTime() / 60_000));
+                      const dayMins = fileMinutes[dayKey] || (fileMinutes[dayKey] = {});
+                      dayMins[minKey] = (dayMins[minKey] || 0) + total;
+                    }
                   }
                 }
                 consumedOffset += carry.length;
@@ -1332,22 +1412,26 @@ export async function probeAgyTranscriptTokens(
         // Ignore unreadable transient file
       }
     }
-    nextCache.set(fileInfo.path, { mtimeMs: fileInfo.mtimeMs, size: fileInfo.size, offset: consumedOffset, daily: fileDaily });
-    mergeConvDaily(convId, fileDaily);
+    nextCache.set(fileInfo.path, { mtimeMs: fileInfo.mtimeMs, size: fileInfo.size, offset: consumedOffset, daily: fileDaily, minutesByDay: fileMinutes });
+    mergeConvDaily(convId, fileDaily, fileMinutes);
   }
 
   const sqliteMod = dbFilesByConvId.size > 0 ? await loadNodeSqlite() : null;
   for (const [convId, dbInfo] of dbFilesByConvId.entries()) {
     const cacheKey = `db:${dbInfo.path}`;
     const cached = cache instanceof Map ? cache.get(cacheKey) : null;
+    const hasCachedMinutes = Boolean(cached && cached.minutesByDay && typeof cached.minutesByDay === "object");
     let dbDaily = null;
-    if (cached && cached.mtimeMs === dbInfo.mtimeMs && cached.size === dbInfo.size) {
+    let dbMinutes = null;
+    if (cached && hasCachedMinutes && cached.mtimeMs === dbInfo.mtimeMs && cached.size === dbInfo.size) {
       dbDaily = cached.daily;
+      dbMinutes = cached.minutesByDay;
     } else {
-      dbDaily = (await parseAntigravitySqliteDb(dbInfo.path, { sessionId: convId, cutoffKey, sqliteMod })) || {};
+      dbMinutes = {};
+      dbDaily = (await parseAntigravitySqliteDb(dbInfo.path, { sessionId: convId, cutoffKey, minuteCutoffKey, minutesOut: dbMinutes, sqliteMod })) || {};
     }
-    nextCache.set(cacheKey, { mtimeMs: dbInfo.mtimeMs, size: dbInfo.size, daily: dbDaily });
-    mergeConvDaily(convId, dbDaily);
+    nextCache.set(cacheKey, { mtimeMs: dbInfo.mtimeMs, size: dbInfo.size, daily: dbDaily, minutesByDay: dbMinutes });
+    mergeConvDaily(convId, dbDaily, dbMinutes);
   }
 
   const daily = {};
@@ -1359,6 +1443,17 @@ export async function probeAgyTranscriptTokens(
       dst.freshTokens += entry.freshTokens;
       dst.cacheReadTokens += entry.cacheReadTokens;
       daily[dayKey] = dst;
+    }
+  }
+
+  const minutesByDay = {};
+  for (const convMins of perConvMinutes.values()) {
+    for (const [dayKey, dayMins] of Object.entries(convMins)) {
+      if (dayKey < minuteCutoffKey || !dayMins) continue;
+      const dst = minutesByDay[dayKey] || (minutesByDay[dayKey] = {});
+      for (const [minKey, tok] of Object.entries(dayMins)) {
+        dst[minKey] = (dst[minKey] || 0) + tok;
+      }
     }
   }
 
@@ -1374,6 +1469,7 @@ export async function probeAgyTranscriptTokens(
   const uniqueConvIds = new Set([...filesByConvId.keys(), ...dbFilesByConvId.keys()]);
   return {
     daily,
+    minutesByDay,
     totalTokens,
     freshTokens,
     cacheReadTokens,

@@ -6,6 +6,7 @@ import os from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  computeGeminiWeeklyCycle,
   computePoolDelta,
   defaultAgyStatePaths,
   discoverAgyCliProcesses,
@@ -15,6 +16,7 @@ import {
   queryAgyCliUsage,
   queryAntigravityQuota,
   readGeminiTelemetryDelta,
+  sumTokensOnDaySince,
 } from "./probe.mjs";
 import { runSelfUpgrade, runUninstaller, scheduleAgentRestart } from "./install.mjs";
 
@@ -205,6 +207,28 @@ export function loadHookTelemetry(telemetryPath) {
   }
 }
 
+const BEIJING_DATE_FMT = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+export function sumHookRecentMinutesOnDaySince(recentMinutes, dayKey, startMs) {
+  if (!recentMinutes || typeof recentMinutes !== "object" || !dayKey || !Number.isFinite(startMs)) return 0;
+  const startMinute = Math.floor(startMs / 60_000);
+  let sum = 0;
+  for (const [minKey, tok] of Object.entries(recentMinutes)) {
+    const m = Number(minKey);
+    const v = Number(tok);
+    if (!Number.isFinite(m) || m < startMinute || !Number.isFinite(v) || v <= 0) continue;
+    if (BEIJING_DATE_FMT.format(new Date(m * 60_000)) === dayKey) {
+      sum += v;
+    }
+  }
+  return Math.round(sum);
+}
+
 export function overlayLiveHookTelemetry(snapshot, telemetryPath, expectedAccount = "") {
   if (!snapshot || !telemetryPath) return snapshot;
   const hook = loadHookTelemetry(telemetryPath);
@@ -227,9 +251,20 @@ export function overlayLiveHookTelemetry(snapshot, telemetryPath, expectedAccoun
       byDate.set(date, { date, sessions: 0, bytes: 0, tokens });
     }
   }
-  const mergedDaily = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(-30);
+  const mergedDaily = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(-31);
   const totalHookTokens = mergedDaily.reduce((sum, d) => sum + Number(d.tokens ?? 0), 0);
   const resolvedAccountEmail = snapshot.agyCli?.accountEmail || hookEmail || null;
+
+  let mergedWeeklyCycle = snapshot.agyCli?.weeklyCycle ?? null;
+  if (mergedWeeklyCycle && typeof mergedWeeklyCycle.startAt === "string" && typeof mergedWeeklyCycle.startDate === "string") {
+    const startMs = Date.parse(mergedWeeklyCycle.startAt);
+    const hookStartDayTokens = sumHookRecentMinutesOnDaySince(hook.recentMinutes, mergedWeeklyCycle.startDate, startMs);
+    const dayCap = mergedDaily.find((d) => d.date === mergedWeeklyCycle.startDate)?.tokens ?? 0;
+    mergedWeeklyCycle = {
+      ...mergedWeeklyCycle,
+      startDayTokens: Math.min(dayCap, Math.max(Number(mergedWeeklyCycle.startDayTokens ?? 0), hookStartDayTokens)),
+    };
+  }
 
   return {
     ...snapshot,
@@ -239,6 +274,7 @@ export function overlayLiveHookTelemetry(snapshot, telemetryPath, expectedAccoun
           ...snapshot.agyCli,
           accountEmail: resolvedAccountEmail,
           dailyActivity30: mergedDaily,
+          weeklyCycle: mergedWeeklyCycle,
         }
       : snapshot.agyCli,
     stats: {
@@ -387,7 +423,7 @@ export async function collectSample(state, opts) {
     probeAgyCliActivity(agyPaths, state.agyFileSizes, calibratedNow),
     shouldRefreshAgyQuota ? queryAgyCliUsage(opts.agyBinaries) : Promise.resolve(state.agyQuota),
     opts.demo
-      ? Promise.resolve({ daily: {}, totalTokens: 0, freshTokens: 0, cacheReadTokens: 0, fileCount: 0, nextCache: state.transcriptCache || new Map() })
+      ? Promise.resolve({ daily: {}, minutesByDay: {}, totalTokens: 0, freshTokens: 0, cacheReadTokens: 0, fileCount: 0, nextCache: state.transcriptCache || new Map() })
       : probeAgyTranscriptTokens(agyPaths, state.transcriptCache, calibratedNow),
   ]);
   if (shouldRefreshAgyQuota) {
@@ -431,7 +467,7 @@ export async function collectSample(state, opts) {
       }
     }
   }
-  const orderedDaily = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(-30);
+  const orderedDaily = [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(-31);
   const dailyWithTokens = orderedDaily.map((d, idx, arr) => {
     if (opts.demo) {
       const fromEnd = arr.length - 1 - idx;
@@ -453,6 +489,32 @@ export async function collectSample(state, opts) {
   });
   const totalHookTokens = dailyWithTokens.reduce((sum, d) => sum + d.tokens, 0);
 
+  const effectiveModels = antigravity.models.length > 0 ? antigravity.models : filteredAgyQuotas;
+  const rawWeeklyCycle = computeGeminiWeeklyCycle(effectiveModels, calibratedNow);
+  let weeklyCycle = null;
+  if (rawWeeklyCycle) {
+    const startDayRowTokens = dailyWithTokens.find((d) => d.date === rawWeeklyCycle.startDate)?.tokens ?? 0;
+    let startDayTokens = startDayRowTokens;
+    if (!opts.demo) {
+      const transcriptStartTokens = skipTranscriptForForeignAccount
+        ? 0
+        : sumTokensOnDaySince(transcriptTokens.minutesByDay, rawWeeklyCycle.startDate, rawWeeklyCycle.startMs);
+      const hookStartTokens = skipCliForForeignAccount
+        ? 0
+        : sumHookRecentMinutesOnDaySince(hookState.recentMinutes, rawWeeklyCycle.startDate, rawWeeklyCycle.startMs);
+      startDayTokens = Math.min(
+        100_000_000_000,
+        Math.max(0, Math.min(startDayRowTokens, Math.max(transcriptStartTokens, hookStartTokens))),
+      );
+    }
+    weeklyCycle = {
+      startAt: rawWeeklyCycle.startAt,
+      resetAt: rawWeeklyCycle.resetAt,
+      startDate: rawWeeklyCycle.startDate,
+      startDayTokens,
+    };
+  }
+
   const agyCli = {
     status: agyProcs.length > 0 ? "running" : agyQuota.status === "connected" || agyActivity.totalSessions > 0 ? "idle" : "not_found",
     pids: agyProcs.map((p) => p.pid),
@@ -465,6 +527,7 @@ export async function collectSample(state, opts) {
     activeSessionsToday: Math.min(10_000, Math.max(0, agyActivity.activeSessionsToday)),
     lastActivityAt: agyActivity.lastActivityAt,
     dailyActivity30: dailyWithTokens,
+    weeklyCycle,
   };
 
   const snapshot = {
@@ -495,7 +558,7 @@ export async function collectSample(state, opts) {
       geminiRequestsDelta: Math.min(10_000, Math.max(0, otel.requestCount)),
       geminiTokensDelta: Math.min(100_000_000, Math.max(0, otel.totalTokens)),
       hookTokensTotal: totalHookTokens,
-      effectiveModels: antigravity.models.length > 0 ? antigravity.models : filteredAgyQuotas,
+      effectiveModels,
       fetchImpl: opts.fetchImpl,
     });
     if (syncResult.status === "ok" && typeof syncResult.clockOffsetMs === "number" && Number.isFinite(syncResult.clockOffsetMs)) {
@@ -521,7 +584,10 @@ export async function collectSample(state, opts) {
 async function pushRemoteSnapshot(endpoint, token, snapshot, intervalDelta) {
   const models = intervalDelta.effectiveModels ?? snapshot.antigravity.models;
   const modelsDigest = models.map((m) => `${m.modelId}:${m.remainingPct}`).join(",");
-  const agyDigest = `${snapshot.agyCli.status}:${snapshot.agyCli.activeSessionsToday}:${intervalDelta.agyTurnsDelta}:${intervalDelta.hookTokensTotal ?? 0}`;
+  const weeklyDigest = snapshot.agyCli.weeklyCycle
+    ? `${snapshot.agyCli.weeklyCycle.startAt}:${snapshot.agyCli.weeklyCycle.startDayTokens}`
+    : "";
+  const agyDigest = `${snapshot.agyCli.status}:${snapshot.agyCli.activeSessionsToday}:${intervalDelta.agyTurnsDelta}:${intervalDelta.hookTokensTotal ?? 0}:${weeklyDigest}`;
   const otelDigest = `${intervalDelta.geminiRequestsDelta}:${intervalDelta.geminiTokensDelta}`;
   const payload = {
     memberName: snapshot.memberName,
@@ -544,6 +610,7 @@ async function pushRemoteSnapshot(endpoint, token, snapshot, intervalDelta) {
       totalSessions: snapshot.agyCli.totalSessions,
       lastActivityAt: snapshot.agyCli.lastActivityAt,
       dailyActivity30: snapshot.agyCli.dailyActivity30,
+      ...(snapshot.agyCli.weeklyCycle ? { weeklyCycle: snapshot.agyCli.weeklyCycle } : {}),
     },
     delta: {
       poolDropPct: snapshot.delta.dropPct,

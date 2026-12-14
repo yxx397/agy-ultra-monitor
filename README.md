@@ -1,13 +1,13 @@
 # Agy Ultra Monitor
 
 > **零依赖、可逐行审阅的 Google AI Ultra 20× / Pro 配额与交互 Token 实时监控面板。**  
-> 支持 Antigravity CLI (`agy`)、Orca 与 Antigravity IDE，开机后台静默运行，本机打开 `http://127.0.0.1:4318` 即可查看实时配额与近 7 / 30 天消耗趋势。
+> 支持 Antigravity CLI (`agy`)、Orca 与 Antigravity IDE，开机后台静默运行，本机打开 `http://127.0.0.1:4318` 即可查看实时配额与每周（对齐 Gemini 周限起始时间）/ 每月消耗趋势。
 
 [![CI](https://github.com/yxx397/agy-ultra-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/yxx397/agy-ultra-monitor/actions/workflows/ci.yml)
 ![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-2E7D32)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0-0284C7)
 ![License: MIT](https://img.shields.io/badge/license-MIT-64748B)
-![Version](https://img.shields.io/badge/version-v1.3.2-111827)
+![Version](https://img.shields.io/badge/version-v1.3.3-111827)
 
 ![Agy Ultra Monitor 本机看板预览](docs/preview.png)
 

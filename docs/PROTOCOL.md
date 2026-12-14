@@ -91,7 +91,13 @@ Content-Type: application/json
         "freshTokens": 3100000,
         "cacheReadTokens": 62300000
       }
-    ]
+    ],
+    "weeklyCycle": {
+      "startAt": "2026-12-10T14:30:17.000Z",
+      "resetAt": "2026-12-17T14:30:17.000Z",
+      "startDate": "2026-12-10",
+      "startDayTokens": 45710000
+    }
   },
   "delta": {
     "poolDropPct": 0.4,

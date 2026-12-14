@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MAX_SESSIONS = 200;
 const MAX_DAILY_DAYS = 35;
+const MAX_RECENT_MINUTES = 500;
+const RECENT_MINUTES_WINDOW_MS = 48 * 3600_000;
 
 export function defaultAgentDir() {
   return process.env.AGY_MONITOR_DIR || join(os.homedir(), ".agy-ultra-monitor");
@@ -75,9 +77,10 @@ export function recordStatuslinePayload(
   }
 
   const telemetryPath = join(agentDir, "agy-telemetry.json");
-  const state = readJsonSafe(telemetryPath, { sessions: {}, daily: {}, lastEmail: null, updatedAt: null });
+  const state = readJsonSafe(telemetryPath, { sessions: {}, daily: {}, recentMinutes: {}, lastEmail: null, updatedAt: null });
   if (!state.sessions || typeof state.sessions !== "object") state.sessions = {};
   if (!state.daily || typeof state.daily !== "object") state.daily = {};
+  if (!state.recentMinutes || typeof state.recentMinutes !== "object") state.recentMinutes = {};
 
   const nowIso = now.toISOString();
   let tokensDelta = 0;
@@ -108,6 +111,8 @@ export function recordStatuslinePayload(
         outputTokens: Number(dayBucket.outputTokens || 0) + outputDelta,
         turns: Number(dayBucket.turns || 0) + 1,
       };
+      const minuteKey = String(Math.floor(now.getTime() / 60_000));
+      state.recentMinutes[minuteKey] = Number(state.recentMinutes[minuteKey] || 0) + tokensDelta;
     }
   }
 
@@ -123,6 +128,13 @@ export function recordStatuslinePayload(
     .sort((a, b) => a[0].localeCompare(b[0]))
     .slice(-MAX_DAILY_DAYS);
   state.daily = Object.fromEntries(dayEntries);
+
+  const minRecentMinute = Math.floor((now.getTime() - RECENT_MINUTES_WINDOW_MS) / 60_000);
+  const minuteEntries = Object.entries(state.recentMinutes)
+    .filter(([k, v]) => Number(k) >= minRecentMinute && Number(v) > 0)
+    .sort((a, b) => Number(a[0]) - Number(b[0]))
+    .slice(-MAX_RECENT_MINUTES);
+  state.recentMinutes = Object.fromEntries(minuteEntries);
 
   mkdirSync(agentDir, { recursive: true, mode: 0o700 });
   const tmpPath = `${telemetryPath}.${process.pid}.${Date.now()}.tmp`;

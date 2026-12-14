@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   buildAgyUsageExecSpec,
+  computeGeminiWeeklyCycle,
   computePoolDelta,
   defaultAgyStatePaths,
   normalizeAgyUsagePayload,
@@ -20,8 +21,9 @@ import {
   probeAgyTranscriptTokens,
   queryAgyCliUsage,
   readGeminiTelemetryDelta,
+  sumTokensOnDaySince,
 } from "./probe.mjs";
-import { buildIdempotencyKey, checkRemoteVersion, collectSample, compareSemver, getCalibratedNowIso, isAllowedLoopbackHost, overlayLiveHookTelemetry, parseArgs, parseServerTimeMs, readLocalVersion, resolveIngestEndpoint, runAutoUpdateCheck, runWithWatchdog, startUiServer } from "./agent.mjs";
+import { buildIdempotencyKey, checkRemoteVersion, collectSample, compareSemver, getCalibratedNowIso, isAllowedLoopbackHost, overlayLiveHookTelemetry, parseArgs, parseServerTimeMs, readLocalVersion, resolveIngestEndpoint, runAutoUpdateCheck, runWithWatchdog, startUiServer, sumHookRecentMinutesOnDaySince } from "./agent.mjs";
 import { assertSafeInstallDir, buildLaunchdPlist, buildSystemdService, buildWindowsVbs, configureAgyStatuslineHook, decodePairingCode, encodePairingCode, isValidPairingCodeFormat, normalizePairingCode, pickSafeProxyEnv, resolveServerOrigin, restoreAgyStatuslineHook, runInstaller, runSelfUpgrade, syncRepoBeforeInstall } from "./install.mjs";
 import { isSafeUpstreamFile, recordStatuslinePayload } from "./statusline-hook.mjs";
 
@@ -241,9 +243,9 @@ test("probeAgyCliActivity tracks metadata size deltas without reading file conte
     assert.equal(first.totalSessions, 1);
     assert.equal(first.activeSessionsToday, 1);
     assert.equal(first.turnsDelta, 0);
-    assert.equal(first.dailyActivity30.length, 30);
-    assert.equal(first.dailyActivity30[29].sessions, 1);
-    assert.equal(first.dailyActivity30[29].bytes, 400);
+    assert.equal(first.dailyActivity30.length, 31);
+    assert.equal(first.dailyActivity30[30].sessions, 1);
+    assert.equal(first.dailyActivity30[30].bytes, 400);
 
     await appendFile(file, Buffer.alloc(600));
     const second = await probeAgyCliActivity({ conversationDirs: [convDir] }, first.nextSizes);
@@ -1482,6 +1484,87 @@ test("parseAntigravitySqliteDb and probeAgyTranscriptTokens decode IDE .db proto
       if (prevEnv === undefined) delete process.env.ANTIGRAVITY_DATA_DIR;
       else process.env.ANTIGRAVITY_DATA_DIR = prevEnv;
     }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v1.3.3 weekly/monthly cycle: computeGeminiWeeklyCycle, minute-level startDayTokens filtering, 31-day coverage & UI controls", async () => {
+  // 1. computeGeminiWeeklyCycle deduces exact startAt = resetAt - 7d and ignores 3p-weekly or expired resetAt
+  const now = new Date("2026-12-14T06:42:00Z"); // Beijing 2026-12-14 14:42
+  const cycle = computeGeminiWeeklyCycle([
+    { modelId: "3p-weekly", label: "Claude/GPT · 每周", window: "weekly", resetAt: "2026-12-17T17:59:59.000Z" },
+    { modelId: "gemini-weekly", label: "Gemini · 每周", window: "weekly", resetAt: "2026-12-17T14:30:17.000Z" },
+  ], now);
+  assert.ok(cycle);
+  assert.equal(cycle.startAt, "2026-12-10T14:30:17.000Z"); // Beijing 2026-12-10 22:30:17
+  assert.equal(cycle.resetAt, "2026-12-17T14:30:17.000Z");
+  assert.equal(cycle.startDate, "2026-12-10");
+
+  // Expired resetAt or non-Gemini weekly returns null
+  assert.equal(computeGeminiWeeklyCycle([{ modelId: "gemini-weekly", window: "weekly", resetAt: "2026-12-13T00:00:00.000Z" }], now), null);
+  assert.equal(computeGeminiWeeklyCycle([{ modelId: "3p-weekly", window: "weekly", resetAt: "2026-12-17T17:59:59.000Z" }], now), null);
+
+  // 2. probeAgyTranscriptTokens populates minutesByDay so startDayTokens excludes pre-start tokens on startDate
+  const tmpDir = await mkdtemp(join(os.tmpdir(), "agy-mon-weekly-"));
+  try {
+    const { mkdir } = await import("node:fs/promises");
+    const logDir = join(tmpDir, "brain", "conv-week", ".system_generated", "logs");
+    await mkdir(logDir, { recursive: true });
+    // On 2026-12-10 Beijing:
+    // - 20:00 BJ (12:00Z): 40_000 tokens (BEFORE weekly start 22:30 BJ = 14:30Z)
+    // - 22:45 BJ (14:45Z): 12_000 tokens (AFTER weekly start 22:30 BJ = 14:30Z)
+    // On 2026-12-11 Beijing:
+    // - 10:00 BJ (02:00Z): 50_000 tokens
+    await writeFile(join(logDir, "transcript.jsonl"), [
+      JSON.stringify({ created_at: "2026-12-10T12:00:00Z", input_tokens: 30_000, output_tokens: 10_000, cache_read_tokens: 0 }),
+      JSON.stringify({ created_at: "2026-12-10T14:45:00Z", input_tokens: 10_000, output_tokens: 2_000, cache_read_tokens: 0 }),
+      JSON.stringify({ created_at: "2026-12-11T02:00:00Z", input_tokens: 40_000, output_tokens: 10_000, cache_read_tokens: 0 }),
+    ].join("\n") + "\n", "utf8");
+
+    const paths = { conversationDirs: [], brainDirs: [join(tmpDir, "brain")], orcaSessionRoots: [], metaFiles: [] };
+    const probed = await probeAgyTranscriptTokens(paths, new Map(), now);
+    // Full day 2026-12-10 keeps all 52_000 tokens (for monthly mode)
+    assert.equal(probed.daily["2026-12-10"].totalTokens, 52_000);
+    // Weekly start day since 2026-12-10 22:30 BJ only counts 12_000 tokens!
+    assert.equal(sumTokensOnDaySince(probed.minutesByDay, cycle.startDate, cycle.startMs), 12_000);
+
+    // Warm cache preserves minutesByDay
+    const cached = await probeAgyTranscriptTokens(paths, probed.nextCache, now);
+    assert.equal(sumTokensOnDaySince(cached.minutesByDay, cycle.startDate, cycle.startMs), 12_000);
+
+    // 3. statusline-hook records recentMinutes so live post-reset tokens are separated from pre-reset tokens on same day
+    const agentDir = join(tmpDir, "agent-home");
+    const preResetNow = new Date("2026-12-14T04:00:00Z"); // 12:00 BJ
+    const postResetNow = new Date("2026-12-14T06:40:00Z"); // 14:40 BJ
+    recordStatuslinePayload(
+      { session_id: "s-reset", context_window: { total_input_tokens: 8000, total_output_tokens: 2000 } },
+      { agentDir, now: preResetNow },
+    );
+    recordStatuslinePayload(
+      { session_id: "s-reset", context_window: { total_input_tokens: 11000, total_output_tokens: 2500 } },
+      { agentDir, now: postResetNow },
+    );
+    const tel = JSON.parse(await readFile(join(agentDir, "agy-telemetry.json"), "utf8"));
+    assert.equal(tel.daily["2026-12-14"].totalTokens, 13_500);
+    assert.equal(
+      sumHookRecentMinutesOnDaySince(tel.recentMinutes, "2026-12-14", Date.parse("2026-12-14T06:30:00Z")),
+      3_500,
+    );
+
+    // 4. probeAgyCliActivity produces 31 date buckets so 31-day calendar months keep day 1
+    const act = await probeAgyCliActivity(paths, new Map(), new Date("2026-12-31T08:00:00Z"));
+    assert.equal(act.dailyActivity30.length, 31);
+    assert.equal(act.dailyActivity30[0].date, "2026-12-01");
+    assert.equal(act.dailyActivity30[30].date, "2026-12-31");
+
+    // 5. dashboard.html uses weekly / monthly segmented controls instead of 7/15/30
+    const html = await readFile(new URL("./dashboard.html", import.meta.url), "utf8");
+    assert.match(html, /data-range="week"[^>]*>每周</);
+    assert.match(html, /data-range="month"[^>]*>每月</);
+    assert.doesNotMatch(html, /data-days="7"/);
+    assert.doesNotMatch(html, /data-days="15"/);
+    assert.doesNotMatch(html, /data-days="30"/);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
