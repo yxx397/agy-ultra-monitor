@@ -44,8 +44,29 @@ function execFileBounded(command, args, options = {}) {
 
 const CSRF_TOKEN_RE = /--csrf_token(?:=|\s+)([^\s"']+)/;
 const PORT_FLAG_RE = /--(?:https?_server_port|server_port|extension_server_port)(?:=|\s+)(\d+)/;
+const IDE_VERSION_RE = /--override_ide_version(?:=|\s+)([^\s"']+)/;
+const STANDALONE_AG_RE = /(?:--standalone\b|--subclient_type(?:=|\s+)hub\b|--read_host_bridge_token_from_stdin\b)/i;
 // Match `agy` / `agy.exe` / `agy.cmd` as the actual executable (supports subcommands like `agy acp` and spaces inside dirs).
 const AGY_EXEC_MATCH_RE = /^(?:"([^"]*?[/\\]agy(?:\.exe|\.cmd)?)"|([^\n]*?[/\\]agy(?:\.exe|\.cmd)?|agy(?:\.exe|\.cmd)?))(?:\s|$)/i;
+
+export function parseStandaloneAntigravityLine(line) {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  const match = trimmed.match(/^(\d+)\s+(.+)$/);
+  if (!match) return null;
+  const pid = Number(match[1]);
+  const command = match[2];
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (!/language_server/i.test(command)) return null;
+  if (CSRF_TOKEN_RE.test(command)) return null;
+  if (!/antigravity/i.test(command) || !STANDALONE_AG_RE.test(command)) return null;
+  const verMatch = command.match(IDE_VERSION_RE);
+  return {
+    pid,
+    mode: "app_standalone_no_csrf",
+    version: verMatch ? verMatch[1].slice(0, 32) : null,
+  };
+}
 
 export function parseProcessLine(line) {
   const trimmed = line.trim();
@@ -142,6 +163,26 @@ export async function discoverAntigravityProcesses(platform = process.platform) 
   try {
     if (platform === "win32") return await discoverWindowsProcesses();
     return await discoverUnixProcesses();
+  } catch {
+    return [];
+  }
+}
+
+export async function discoverAntigravityStandaloneProcesses(platform = process.platform) {
+  try {
+    if (platform === "win32") {
+      const script = [
+        "$procs = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'language_server' -and $_.CommandLine -match 'antigravity' -and $_.CommandLine -notmatch '--csrf_token' };",
+        "foreach ($p in $procs) { Write-Output \"$($p.ProcessId) $($p.CommandLine)\"; }",
+      ].join(" ");
+      const { stdout } = await execFileBounded("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], {
+        timeout: 5000,
+        windowsHide: true,
+      });
+      return stdout.split(/\r?\n/).map(parseStandaloneAntigravityLine).filter(Boolean);
+    }
+    const { stdout } = await execFileBounded("ps", ["-ww", "-eo", "pid=,args="], { timeout: 3000 });
+    return stdout.split(/\r?\n/).map(parseStandaloneAntigravityLine).filter(Boolean);
   } catch {
     return [];
   }
@@ -1582,7 +1623,10 @@ export async function findAgyBinaries(platform = process.platform, homeDir = os.
     const appData = process.env.APPDATA || join(homeDir, "AppData", "Roaming");
     candidates.push(
       join(homeDir, ".local", "bin", "agy.exe"),
+      join(homeDir, ".gemini", "antigravity-cli", "bin", "agy.exe"),
+      join(homeDir, ".antigravity", "bin", "agy.exe"),
       join(localAppData, "Programs", "Antigravity", "agy.exe"),
+      join(localAppData, "Programs", "Antigravity", "resources", "bin", "agy.exe"),
       join(localAppData, "Antigravity", "agy.exe"),
       join(appData, "npm", "agy.cmd"),
       "agy.exe",
@@ -1594,11 +1638,26 @@ export async function findAgyBinaries(platform = process.platform, homeDir = os.
       join(homeDir, ".local", "bin", "agy"),
       join(homeDir, ".gemini", "antigravity-cli", "bin", "agy"),
       join(homeDir, ".antigravity", "bin", "agy"),
+      join(homeDir, ".npm-global", "bin", "agy"),
+      join(homeDir, ".volta", "bin", "agy"),
+      join(homeDir, ".bun", "bin", "agy"),
       "/opt/homebrew/bin/agy",
       "/usr/local/bin/agy",
-      ...(platform === "darwin" ? ["/Applications/Antigravity.app/Contents/Resources/app/bin/agy"] : []),
+      ...(platform === "darwin" ? [
+        "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
+        "/Applications/Antigravity.app/Contents/Resources/bin/agy",
+      ] : []),
       "agy",
     );
+    try {
+      const nvmDir = join(homeDir, ".nvm", "versions", "node");
+      const versions = await readdir(nvmDir);
+      for (const ver of versions.sort().reverse()) {
+        candidates.push(join(nvmDir, ver, "bin", "agy"));
+      }
+    } catch {
+      // No nvm directory
+    }
   }
   const existing = [];
   for (const bin of new Set(candidates)) {

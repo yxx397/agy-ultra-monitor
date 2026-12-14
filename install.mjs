@@ -1054,6 +1054,9 @@ if (isMainModule()) {
       } else {
         console.log(`[agy-monitor] 配对成功 (${res.remark}) -> ${res.server}`);
       }
+      if (!res.localOnly && !res.account) {
+        console.log(`[agy-monitor] 提示：暂未自动识别到登录邮箱（如仅使用 Antigravity 2.0 桌面版，建议安装并登录官方 agy CLI 以同步 5h/每周配额与邮箱，或运行 node install.mjs --account <邮箱> 手动绑定）`);
+      }
       console.log(`[agy-monitor] 已设置为开机后台自动运行 (${res.service.mode})，本机状态页: http://127.0.0.1:4318`);
     })
     .catch((err) => {

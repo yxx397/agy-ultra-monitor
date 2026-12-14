@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.7] - 2026-12-14
+
+### Fixed
+- **正确识别 Antigravity 2.0 Desktop App（standalone/hub 无命令行 `--csrf_token` 模式）**：
+  - `probe.mjs` 新增 `parseStandaloneAntigravityLine` 与 `discoverAntigravityStandaloneProcesses`，准确识别 Antigravity 2.0 Desktop App 启动的 `language_server --standalone --override_ide_name antigravity --subclient_type hub ... --read_host_bridge_token_from_stdin` 进程与版本号（不再误判为 `not_running`），同时保持远端上报 `status: "unreachable"` 向后兼容；
+  - `dashboard.html` 与 `--doctor` 清晰显示 `Antigravity 2.0 App` 运行状态（提示 Token 已正常统计，并明确说明因 2.0 安全收紧不再暴露本地配额凭证，如需 5h/每周配额窗口与邮箱自动识别可安装并登录官方 `agy` CLI）；
+  - 扩展 `findAgyBinaries()` 候选路径，覆盖 `/Applications/Antigravity.app/Contents/Resources/bin/agy`、`~/.nvm`、`~/.volta`、`~/.bun`、`~/.npm-global` 及 Windows `resources/bin/agy.exe`。
+
 ## [1.3.6] - 2026-12-14
 
 ### Fixed

@@ -11,6 +11,7 @@ import {
   defaultAgyStatePaths,
   discoverAgyCliProcesses,
   discoverAntigravityProcesses,
+  discoverAntigravityStandaloneProcesses,
   probeAgyCliActivity,
   probeAgyTranscriptTokens,
   queryAgyCliUsage,
@@ -277,8 +278,8 @@ export function applyForeignAccountFilter(
     ? {
         expectedAccount: normExpected,
         initialized: Boolean(inputLedger.initialized),
-        prevRawDaily: { ...(inputLedger.prevRawDaily || {}) },
-        excludedDaily: { ...(inputLedger.excludedDaily || {}) },
+        prevRawDaily: { ...inputLedger.prevRawDaily },
+        excludedDaily: { ...inputLedger.excludedDaily },
         prevRawMinutes: Object.fromEntries(
           Object.entries(inputLedger.prevRawMinutes || {})
             .filter(([k, v]) => k >= minCutoff && v && typeof v === "object")
@@ -612,6 +613,22 @@ export async function collectSample(state, opts) {
         break;
       }
       if (antigravity.status === "not_running") antigravity = result;
+    }
+    if (antigravity.status === "not_running" && !foreignIdeEmail) {
+      const standaloneProcs = await (opts.discoverStandaloneImpl ? opts.discoverStandaloneImpl() : discoverAntigravityStandaloneProcesses());
+      if (standaloneProcs.length > 0) {
+        const firstApp = standaloneProcs[0];
+        antigravity = {
+          status: "unreachable",
+          reason: "app_standalone_no_csrf",
+          appVersion: firstApp.version ?? null,
+          pid: firstApp.pid,
+          port: null,
+          method: "StandaloneApp",
+          accountEmail: null,
+          models: [],
+        };
+      }
     }
   }
 
@@ -1170,12 +1187,17 @@ async function runDoctor(opts) {
     }
   }));
 
-  const [agProcs, agyProcs, agyActivity, agyQuota] = await Promise.all([
+  const [agProcs, standaloneProcs, agyProcs, agyActivity, agyQuota] = await Promise.all([
     discoverAntigravityProcesses(),
+    discoverAntigravityStandaloneProcesses(),
     discoverAgyCliProcesses(),
     probeAgyCliActivity(paths, new Map()),
     queryAgyCliUsage(),
   ]);
+
+  const standaloneNoQuotaHint = standaloneProcs.length > 0 && agProcs.length === 0 && agyQuota.status !== "connected"
+    ? "已检测到运行中的 Antigravity 2.0 桌面版（Token 消耗可通过 .db/transcript.jsonl 正常统计），但新版 App 不再在命令行暴露 --csrf_token；如需 5h/每周配额窗口与自动邮箱识别，请安装并登录官方 agy CLI。"
+    : null;
 
   const report = {
     nodeVersion: process.versions.node,
@@ -1192,6 +1214,8 @@ async function runDoctor(opts) {
     agyActiveToday: agyActivity.activeSessionsToday,
     agyLastActivityAt: agyActivity.lastActivityAt,
     antigravityIdeProcesses: agProcs.map((p) => ({ pid: p.pid, ports: p.ports })),
+    antigravityStandaloneProcesses: standaloneProcs.map((p) => ({ pid: p.pid, version: p.version, mode: p.mode })),
+    ...(standaloneNoQuotaHint ? { hint: standaloneNoQuotaHint } : {}),
     geminiOtelConfigured: Boolean(opts.otelFile),
     remoteConfigured: Boolean(opts.endpoint && opts.token),
   };

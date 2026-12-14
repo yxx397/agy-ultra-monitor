@@ -17,6 +17,7 @@ import {
   parseListeningPorts,
   parseMacSystemProxy,
   parseProcessLine,
+  parseStandaloneAntigravityLine,
   probeAgyCliActivity,
   probeAgyTranscriptTokens,
   queryAgyCliUsage,
@@ -1844,4 +1845,68 @@ test("v1.3.6 foreign account isolation: excludes foreign sessions and disk delta
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("v1.3.7 Antigravity 2.0 standalone app detection: recognizes stdin-auth language_server, keeps remote contract compatible, and updates dashboard guidance", async () => {
+  // 1. parseStandaloneAntigravityLine matches Antigravity 2.0 Desktop App command line without --csrf_token
+  const ag2Line = "54321 /Applications/Antigravity.app/Contents/Resources/bin/language_server --standalone --override_ide_name antigravity --subclient_type hub --override_ide_version 2.40.0 --https_server_port 0 --http_server_port 0 --read_host_bridge_token_from_stdin";
+  assert.equal(parseProcessLine(ag2Line), null);
+  assert.deepEqual(parseStandaloneAntigravityLine(ag2Line), {
+    pid: 54321,
+    mode: "app_standalone_no_csrf",
+    version: "2.40.0",
+  });
+  // Legacy IDE with --csrf_token stays handled by parseProcessLine, not standalone
+  assert.equal(
+    parseStandaloneAntigravityLine("48210 /Applications/Antigravity.app/Contents/Resources/language_server_macos --csrf_token tok_abc"),
+    null,
+  );
+  // Non-Antigravity language server is ignored
+  assert.equal(
+    parseStandaloneAntigravityLine("99999 /usr/local/bin/typescript-language-server --stdio"),
+    null,
+  );
+
+  // 2. collectSample sets local antigravity.reason = app_standalone_no_csrf while sending contract-valid status='unreachable' remotely
+  let capturedIngest = null;
+  const state = {
+    prevModels: [],
+    prevAgyModels: [],
+    agyQuota: { status: "unavailable", binary: null, buckets: [], error: "ENOENT" },
+    lastAgyQuotaMono: performance.now(),
+    otelOffset: 0,
+    agyFileSizes: new Map(),
+    transcriptCache: new Map(),
+    historyPct: [],
+    stats: { localDropEvents: 0, agyTurns: 0, agyBytes: 0, geminiRequests: 0, geminiTokens: 0 },
+    sync: { status: "pending", lastSuccessAt: null, lastError: null },
+  };
+  const snap = await collectSample(state, {
+    member: "Kevin-Mac",
+    account: "",
+    endpoint: "https://dashboard.example.com/api/family-usage/ingest",
+    token: "fqa_test_token_12345678901234567890123456789012",
+    otelFile: "",
+    demo: false,
+    agyPaths: { conversationDirs: [], brainDirs: [], orcaSessionRoots: [], metaFiles: [] },
+    agyBinaries: [],
+    discoverStandaloneImpl: async () => [{ pid: 54321, mode: "app_standalone_no_csrf", version: "2.40.0" }],
+    fetchImpl: async (_url, init) => {
+      capturedIngest = JSON.parse(init.body);
+      return new Response(JSON.stringify({ accepted: true, duplicate: false, stale: false, serverTime: new Date().toISOString() }), { status: 200 });
+    },
+  });
+  assert.equal(snap.antigravity.status, "unreachable");
+  assert.equal(snap.antigravity.reason, "app_standalone_no_csrf");
+  assert.equal(snap.antigravity.appVersion, "2.40.0");
+  assert.equal(snap.antigravity.pid, 54321);
+  assert.equal(capturedIngest.antigravity.status, "unreachable");
+
+  // 3. dashboard.html inline script compiles cleanly and includes Antigravity 2.0 standalone recognition
+  const html = await readFile(new URL("./dashboard.html", import.meta.url), "utf8");
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch);
+  new Function(scriptMatch[1]);
+  assert.match(html, /app_standalone_no_csrf/);
+  assert.match(html, /Antigravity 2\.0/);
 });

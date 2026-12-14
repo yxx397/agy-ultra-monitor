@@ -754,9 +754,16 @@
 
       const sumProbe = document.getElementById("sumProbe");
       const sumProbeSub = document.getElementById("sumProbeSub");
+      const isStandaloneApp = ag.reason === "app_standalone_no_csrf";
       if (ag.status === "connected" && (ag.models?.length ?? 0) > 0) {
         sumProbe.innerHTML = `<span class="dot"></span>Antigravity IDE`;
         sumProbeSub.textContent = `PID ${ag.pid} · ${snapshot.platform}`;
+      } else if (isStandaloneApp && (agy.quotas?.length ?? 0) > 0) {
+        sumProbe.innerHTML = `<span class="dot"></span>Antigravity 2.0 + agy`;
+        sumProbeSub.textContent = `PID ${ag.pid}${ag.appVersion ? ` · v${ag.appVersion}` : ""} · ${snapshot.platform}`;
+      } else if (isStandaloneApp) {
+        sumProbe.innerHTML = `<span class="dot"></span>Antigravity 2.0 App`;
+        sumProbeSub.textContent = `PID ${ag.pid}${ag.appVersion ? ` · v${ag.appVersion}` : ""} · 已统计 Token`;
       } else if (agy.status === "running") {
         sumProbe.innerHTML = `<span class="dot"></span>agy CLI 运行中`;
         const pids = agy.pids || [];
@@ -772,7 +779,11 @@
 
       const available = quotas.filter((q) => Number(q.remainingPct) > 0).length;
       document.getElementById("sumQuotas").textContent = quotas.length ? `${available} / ${quotas.length}` : "—";
-      document.getElementById("sumQuotasSub").textContent = quotas.length ? "未触顶窗口数量" : "待运行 agy 或 IDE 后探测";
+      document.getElementById("sumQuotasSub").textContent = quotas.length
+        ? "未触顶窗口数量"
+        : isStandaloneApp
+          ? "2.0 App 需配合 agy CLI 读配额"
+          : "待运行 agy 或 IDE 后探测";
 
       const weeklyCycle = resolveWeeklyCycle(quotas, agy.weeklyCycle);
       const points = buildCycleWindow(agy.dailyActivity30, rangeMode, weeklyCycle);
@@ -821,14 +832,19 @@
         }
       }
       if (!quotas.length) {
-        let diagText = agy.quotaError || "";
-        if (diagText === "ENOENT") {
-          diagText = ag.status === "unreachable"
-            ? "未安装 agy CLI，且检测到 Antigravity 桌面版但无法连通本地配额端口"
-            : "未安装 agy CLI，且当前未检测到运行中的 Antigravity 桌面版（请打开 IDE 或安装 agy CLI）";
+        if (isStandaloneApp) {
+          const verTag = ag.appVersion ? ` (v${escapeHtml(ag.appVersion)})` : "";
+          quotaEl.innerHTML = `<div class="empty-box"><strong>已检测到运行中的 Antigravity 2.0 桌面版${verTag}</strong>（右侧 Token 消耗已正常统计）。<br /><span style="font-size:12px;opacity:0.9;">Antigravity 2.0 不再对外暴露本地配额端口凭证，因此无法直连读取 5h / 每周配额百分比与账号邮箱。如需同步显示配额窗口，请在本机安装并登录一次官方 <code class="mono">agy</code> CLI（无需切换开发工具，登录后后台自动读取配额）。</span></div>`;
+        } else {
+          let diagText = agy.quotaError || "";
+          if (diagText === "ENOENT") {
+            diagText = ag.status === "unreachable"
+              ? "未安装 agy CLI，且检测到 Antigravity 桌面版但无法连通本地配额端口"
+              : "未安装 agy CLI，且当前未检测到运行中的 Antigravity 桌面版（请打开 IDE 或安装 agy CLI）";
+          }
+          const errDetail = diagText ? `<br /><span class="mono" style="font-size:11.5px;opacity:0.85;">诊断信息：${escapeHtml(diagText)}</span>` : "";
+          quotaEl.innerHTML = `<div class="empty-box">暂未读取到配额窗口（请确认本机已登录 <code class="mono">agy</code> 或保持 Antigravity 桌面版开启）。${errDetail}</div>`;
         }
-        const errDetail = diagText ? `<br /><span class="mono" style="font-size:11.5px;opacity:0.85;">诊断信息：${escapeHtml(diagText)}</span>` : "";
-        quotaEl.innerHTML = `<div class="empty-box">暂未读取到配额窗口（请确认本机已登录 <code class="mono">agy</code> 或保持 Antigravity 桌面版开启）。${errDetail}</div>`;
       } else {
         quotaEl.innerHTML = `<div class="quota-grid">${quotas.map((q) => {
           const rem = Number(q.remainingPct ?? 0);
