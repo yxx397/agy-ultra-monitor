@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
-import { createReadStream } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { createReadStream, existsSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { access, open, readdir, stat } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import os from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join, resolve, win32 } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -488,9 +489,36 @@ export async function discoverAgyCliProcesses(platform = process.platform) {
   }
 }
 
-export function defaultAgyStatePaths(homeDir = os.homedir()) {
+function expandLeadingTilde(p, homeDir) {
+  return typeof p === "string" ? p.trim().replace(/^~(?=$|[\\/])/, () => homeDir) : "";
+}
+
+export function inferSurfaceFromPath(dirPath) {
+  const norm = String(dirPath || "").replace(/\\/g, "/").toLowerCase();
+  if (/\/agy-sessions\/[^/]+(?:\/(?:conversations|brain))?\/?$/.test(norm)) return "orca";
+  if (/\/\.gemini\/sessions\/[a-f0-9]{32}(?:\/(?:conversations|brain))?\/?$/.test(norm)) return "orca";
+  if (/\/antigravity-(?:agy-)?chat\/antigravity-acp(?:\/(?:conversations|brain))?\/?$/.test(norm)) return "orca";
+  if (/\/providers\/antigravity\/[a-f0-9]{64}\/antigravity-acp(?:\/(?:conversations|brain))?\/?$/.test(norm)) return "t3code";
+  if (/\/antigravity-acp(?:\/(?:conversations|brain))?\/?$/.test(norm)) return "acp";
+  if (/\/antigravity-cli(?:\/(?:conversations|brain))?\/?$/.test(norm)) return "cli";
+  if (/\/antigravity-ide(?:\/(?:conversations|brain))?\/?$/.test(norm)) return "ide";
+  if (/\/antigravity(?:-backup)?(?:\/(?:conversations|brain))?\/?$/.test(norm)) return "desktopApp";
+  return "cli";
+}
+
+export function isHostedSurface(surface) {
+  return surface === "orca" || surface === "t3code" || surface === "acp";
+}
+
+export function defaultAgyStatePaths(homeDir = os.homedir(), {
+  platform = process.platform,
+  env = homeDir === os.homedir() ? process.env : process.env,
+} = {}) {
   const homes = new Set([homeDir]);
-  if (process.env.USERPROFILE) homes.add(process.env.USERPROFILE);
+  if (env.USERPROFILE) homes.add(env.USERPROFILE);
+  if (platform === "win32" && env.HOMEDRIVE && env.HOMEPATH) {
+    homes.add(`${env.HOMEDRIVE}${env.HOMEPATH}`);
+  }
   const roots = new Set();
   for (const h of homes) {
     roots.add(join(h, ".gemini", "antigravity-cli"));
@@ -500,8 +528,18 @@ export function defaultAgyStatePaths(homeDir = os.homedir()) {
     roots.add(join(h, ".gemini", "antigravity-acp"));
     roots.add(join(h, ".config", "antigravity"));
   }
-  if (process.env.GEMINI_CLI_HOME) {
-    roots.add(join(process.env.GEMINI_CLI_HOME, "antigravity-cli"));
+  if (env.GEMINI_CLI_HOME) {
+    const cliHome = expandLeadingTilde(env.GEMINI_CLI_HOME, homeDir);
+    if (cliHome) roots.add(join(cliHome, "antigravity-cli"));
+  }
+  if (env.GEMINI_HOME) {
+    const gemHome = expandLeadingTilde(env.GEMINI_HOME, homeDir);
+    if (gemHome) {
+      roots.add(join(gemHome, "antigravity"));
+      roots.add(join(gemHome, "antigravity-cli"));
+      roots.add(join(gemHome, "antigravity-ide"));
+      roots.add(join(gemHome, "antigravity-acp"));
+    }
   }
   const conversationDirsSet = new Set();
   const brainDirsSet = new Set();
@@ -512,9 +550,9 @@ export function defaultAgyStatePaths(homeDir = os.homedir()) {
     metaFilesSet.add(join(root, "cli.log"));
     metaFilesSet.add(join(root, "history.jsonl"));
   }
-  if (process.env.ANTIGRAVITY_DATA_DIR) {
-    for (const rawEntry of process.env.ANTIGRAVITY_DATA_DIR.split(",")) {
-      const entry = rawEntry.trim();
+  if (env.ANTIGRAVITY_DATA_DIR) {
+    for (const rawEntry of env.ANTIGRAVITY_DATA_DIR.split(",")) {
+      const entry = expandLeadingTilde(rawEntry, homeDir);
       if (!entry) continue;
       if (basename(entry) === "conversations") {
         conversationDirsSet.add(entry);
@@ -524,18 +562,63 @@ export function defaultAgyStatePaths(homeDir = os.homedir()) {
       }
     }
   }
-  const orcaSessionRoots = new Set();
-  for (const h of homes) {
-    orcaSessionRoots.add(join(h, "Library", "Application Support", "orca", "agy-sessions"));
-    orcaSessionRoots.add(join(h, ".config", "orca", "agy-sessions"));
-    orcaSessionRoots.add(join(h, ".local", "share", "orca", "agy-sessions"));
+
+  // Orca managed session roots + legacy shared Orca ACP homes + Windows cross-volume slots
+  const orcaBaseDirs = new Set();
+  if (env.ORCA_USER_DATA_PATH) {
+    const customOrca = expandLeadingTilde(env.ORCA_USER_DATA_PATH, homeDir);
+    if (customOrca) orcaBaseDirs.add(customOrca);
   }
-  if (process.env.APPDATA) orcaSessionRoots.add(join(process.env.APPDATA, "orca", "agy-sessions"));
-  if (process.env.LOCALAPPDATA) orcaSessionRoots.add(join(process.env.LOCALAPPDATA, "orca", "agy-sessions"));
+  if (env.XDG_CONFIG_HOME) {
+    const xdg = expandLeadingTilde(env.XDG_CONFIG_HOME, homeDir);
+    if (xdg) orcaBaseDirs.add(join(xdg, "orca"));
+  }
+  for (const h of homes) {
+    orcaBaseDirs.add(join(h, "Library", "Application Support", "orca"));
+    orcaBaseDirs.add(join(h, ".config", "orca"));
+    orcaBaseDirs.add(join(h, ".local", "share", "orca"));
+  }
+  if (env.APPDATA) orcaBaseDirs.add(join(env.APPDATA, "orca"));
+  if (env.LOCALAPPDATA) orcaBaseDirs.add(join(env.LOCALAPPDATA, "orca"));
+
+  const orcaSessionRoots = new Set();
+  for (const base of orcaBaseDirs) {
+    orcaSessionRoots.add(join(base, "agy-sessions"));
+    for (const folder of ["antigravity-chat", "antigravity-agy-chat"]) {
+      conversationDirsSet.add(join(base, folder, "antigravity-acp", "conversations"));
+      brainDirsSet.add(join(base, folder, "antigravity-acp", "brain"));
+    }
+  }
+  // Windows cross-volume Orca slots live under %USERPROFILE%\.gemini\sessions\<32hex>
+  if (platform === "win32") {
+    const primaryOrca = env.ORCA_USER_DATA_PATH
+      ? expandLeadingTilde(env.ORCA_USER_DATA_PATH, homeDir)
+      : (env.APPDATA ? join(env.APPDATA, "orca") : "");
+    for (const h of homes) {
+      const geminiDir = join(h, ".gemini");
+      if (!primaryOrca || win32.isAbsolute(win32.relative(geminiDir, primaryOrca))) {
+        orcaSessionRoots.add(join(geminiDir, "sessions"));
+      }
+    }
+  }
+
+  // T3 Code hosted Antigravity provider slots (~/.t3/{userdata,dev}/providers/antigravity/<64hex>/antigravity-acp)
+  const t3SessionRoots = new Set();
+  const customT3Home = env.T3CODE_HOME ? expandLeadingTilde(env.T3CODE_HOME, homeDir) : "";
+  if (customT3Home) {
+    t3SessionRoots.add(join(customT3Home, "userdata", "providers", "antigravity"));
+  } else {
+    for (const h of homes) {
+      t3SessionRoots.add(join(h, ".t3", "userdata", "providers", "antigravity"));
+      t3SessionRoots.add(join(h, ".t3", "dev", "providers", "antigravity"));
+    }
+  }
+
   return {
     conversationDirs: [...conversationDirsSet],
     brainDirs: [...brainDirsSet],
     orcaSessionRoots: [...orcaSessionRoots],
+    t3SessionRoots: [...t3SessionRoots],
     metaFiles: [...metaFilesSet],
   };
 }
@@ -551,20 +634,29 @@ function formatBeijingDateKey(date) {
   return BEIJING_DATE_FMT.format(date);
 }
 
-async function expandOrcaSubdirs(orcaSessionRoots = [], leaf) {
+async function expandHostedSubdirs(sessionRoots = [], nestedParts = [], leaf, slotPattern = null) {
   const dirs = [];
-  for (const root of orcaSessionRoots) {
+  for (const root of sessionRoots || []) {
     try {
       const entries = await readdir(root, { withFileTypes: true });
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
-        dirs.push(join(root, entry.name, leaf));
+        if (slotPattern && !slotPattern.test(entry.name)) continue;
+        dirs.push(join(root, entry.name, ...nestedParts, leaf));
       }
     } catch {
-      // Directory may not exist on machines without Orca
+      // Directory may not exist on machines without this host
     }
   }
   return dirs;
+}
+
+async function expandOrcaSubdirs(orcaSessionRoots = [], leaf) {
+  return expandHostedSubdirs(orcaSessionRoots, [], leaf);
+}
+
+async function expandT3Subdirs(t3SessionRoots = [], leaf) {
+  return expandHostedSubdirs(t3SessionRoots, ["antigravity-acp"], leaf, /^[a-f0-9]{64}$/i);
 }
 
 function buildBeijingDateKeys(days, now = new Date()) {
@@ -594,7 +686,8 @@ export async function probeAgyCliActivity(paths = defaultAgyStatePaths(), prevSi
   let latestMtimeMs = 0;
 
   const orcaConvDirs = await expandOrcaSubdirs(paths.orcaSessionRoots, "conversations");
-  const allConvDirs = [...(paths.conversationDirs || []), ...orcaConvDirs];
+  const t3ConvDirs = await expandT3Subdirs(paths.t3SessionRoots, "conversations");
+  const allConvDirs = [...(paths.conversationDirs || []), ...orcaConvDirs, ...t3ConvDirs];
 
   for (const dir of allConvDirs) {
     try {
@@ -669,15 +762,491 @@ export async function probeAgyCliActivity(paths = defaultAgyStatePaths(), prevSi
   };
 }
 
-// Zero-dependency read-only Protobuf + SQLite parser for Antigravity IDE/CLI conversation `.db` files
-// (gen_metadata / steps / trajectory_metadata_blob). Extracts ONLY numeric token counters & timestamps.
+// Zero-dependency read-only Protobuf + SQLite parser for Antigravity IDE/CLI/Desktop/Orca/T3/ACP `.db` files.
+// Extracts ONLY numeric token counters, timestamps, and short step fingerprints (never conversation text or secrets).
+const SCAN_CACHE_VERSION = 2;
+const STEP_USAGE_SQL =
+  "SELECT idx, metadata FROM steps WHERE step_type IN (15, 23) AND status IN (3, 5, 6, 7) AND metadata IS NOT NULL ORDER BY idx ASC";
+const IDE_STATE_AUTH_QUERY =
+  "SELECT key, value FROM ItemTable WHERE key IN ('google.google-antigravity', 'antigravityAuthStatus')";
+
 let sqliteModulePromise = null;
+let cliSqliteAvailable = null;
+let cliSqliteSupportsReadonly = true;
+let pythonSqliteBin = undefined;
+
+export function suppressSqliteExperimentalWarning(proc = globalThis.process) {
+  if (!proc || typeof proc.emitWarning !== "function") return false;
+  if (proc.emitWarning.__agySqliteQuiet) return true;
+  const origEmitWarning = proc.emitWarning;
+  const wrapped = function agyQuietSqliteEmitWarning(warning, ...args) {
+    const msg = typeof warning === "string" ? warning : String(warning?.message || "");
+    const opt = args[0];
+    const type = typeof opt === "string"
+      ? opt
+      : String((opt && typeof opt === "object" ? opt.type : "") || warning?.name || "");
+    if (type === "ExperimentalWarning" && /sqlite/i.test(msg)) return;
+    return origEmitWarning.call(this, warning, ...args);
+  };
+  wrapped.__agySqliteQuiet = true;
+  proc.emitWarning = wrapped;
+  return true;
+}
 
 async function loadNodeSqlite() {
   if (!sqliteModulePromise) {
+    suppressSqliteExperimentalWarning();
     sqliteModulePromise = import("node:sqlite").catch(() => null);
   }
   return sqliteModulePromise;
+}
+
+// Pure-JS read-only SQLite WAL (Write-Ahead Log) frame merger (SQLite fileformat2 WAL spec).
+// Lets snapshot readers see live uncommitted-to-main-db WAL transactions without locking or mutating source files.
+const WAL_MAGIC_LE = 0x377f0682;
+const WAL_MAGIC_BE = 0x377f0683;
+const WAL_FORMAT_VERSION = 3007000;
+const WAL_HEADER_SIZE = 32;
+const WAL_FRAME_HEADER_SIZE = 24;
+const MAX_WAL_OUTPUT_BYTES = 256 * 1024 * 1024;
+
+function walChecksumBytes(bytes, offset, length, bigEndian, s0Init, s1Init) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset + offset, length);
+  const littleEndian = !bigEndian;
+  let s0 = s0Init >>> 0;
+  let s1 = s1Init >>> 0;
+  for (let i = 0; i + 8 <= length; i += 8) {
+    const x0 = view.getUint32(i, littleEndian);
+    const x1 = view.getUint32(i + 4, littleEndian);
+    s0 = (s0 + x0 + s1) >>> 0;
+    s1 = (s1 + x1 + s0) >>> 0;
+  }
+  return [s0, s1];
+}
+
+function readSqlitePageSize(dbBytes) {
+  if (!dbBytes || dbBytes.length < 100) return 0;
+  const view = new DataView(dbBytes.buffer, dbBytes.byteOffset, 100);
+  const raw = view.getUint16(16, false);
+  if (raw === 1) return 65536;
+  if (raw >= 512 && (raw & (raw - 1)) === 0) return raw;
+  return 0;
+}
+
+export function mergeSqliteWalBuffers(dbBytes, walBytes) {
+  if (!(dbBytes instanceof Uint8Array) || dbBytes.length < 100) return dbBytes;
+  const pageSize = readSqlitePageSize(dbBytes);
+  if (!pageSize) return dbBytes;
+
+  const hasWalFlag = dbBytes[18] === 2 || dbBytes[19] === 2;
+  const normalizeLegacyCopy = () => {
+    if (!hasWalFlag) return dbBytes;
+    const copy = new Uint8Array(dbBytes);
+    copy[18] = 1;
+    copy[19] = 1;
+    return copy;
+  };
+
+  if (!(walBytes instanceof Uint8Array) || walBytes.length < WAL_HEADER_SIZE) {
+    return normalizeLegacyCopy();
+  }
+  const walView = new DataView(walBytes.buffer, walBytes.byteOffset, walBytes.byteLength);
+  const magic = walView.getUint32(0, false);
+  if (magic !== WAL_MAGIC_LE && magic !== WAL_MAGIC_BE) return normalizeLegacyCopy();
+
+  const bigEndianChecksum = magic === WAL_MAGIC_BE;
+  const formatVersion = walView.getUint32(4, false);
+  const walPageSize = walView.getUint32(8, false);
+  if (formatVersion !== WAL_FORMAT_VERSION || walPageSize !== pageSize) return normalizeLegacyCopy();
+
+  const salt1 = walView.getUint32(16, false);
+  const salt2 = walView.getUint32(20, false);
+  const headerCsum0 = walView.getUint32(24, false);
+  const headerCsum1 = walView.getUint32(28, false);
+  const [calcH0, calcH1] = walChecksumBytes(walBytes, 0, 24, bigEndianChecksum, 0, 0);
+  if (calcH0 !== headerCsum0 || calcH1 !== headerCsum1) return normalizeLegacyCopy();
+
+  const frameSize = WAL_FRAME_HEADER_SIZE + pageSize;
+  let s0 = calcH0;
+  let s1 = calcH1;
+  let pending = [];
+  const committedPages = new Map();
+  let finalDbPages = Math.floor(dbBytes.length / pageSize);
+
+  for (let offset = WAL_HEADER_SIZE; offset + frameSize <= walBytes.length; offset += frameSize) {
+    const pageNumber = walView.getUint32(offset, false);
+    const dbSizeAfterCommit = walView.getUint32(offset + 4, false);
+    const fSalt1 = walView.getUint32(offset + 8, false);
+    const fSalt2 = walView.getUint32(offset + 12, false);
+    const fCsum0 = walView.getUint32(offset + 16, false);
+    const fCsum1 = walView.getUint32(offset + 20, false);
+
+    if (pageNumber === 0 || fSalt1 !== salt1 || fSalt2 !== salt2) break;
+
+    const [t0, t1] = walChecksumBytes(walBytes, offset, 8, bigEndianChecksum, s0, s1);
+    const [nextS0, nextS1] = walChecksumBytes(walBytes, offset + WAL_FRAME_HEADER_SIZE, pageSize, bigEndianChecksum, t0, t1);
+    if (nextS0 !== fCsum0 || nextS1 !== fCsum1) break;
+
+    s0 = nextS0;
+    s1 = nextS1;
+    pending.push({ pageNumber, dataOffset: offset + WAL_FRAME_HEADER_SIZE });
+
+    if (dbSizeAfterCommit > 0) {
+      for (const frame of pending) committedPages.set(frame.pageNumber, frame.dataOffset);
+      finalDbPages = dbSizeAfterCommit;
+      pending = [];
+    }
+  }
+
+  if (committedPages.size === 0) return normalizeLegacyCopy();
+
+  const maxAllowedOutBytes = Math.min(
+    MAX_WAL_OUTPUT_BYTES,
+    Math.max(dbBytes.length, 0) + walBytes.length + pageSize * 16,
+  );
+  const outLen = Math.max(finalDbPages * pageSize, pageSize);
+  if (!Number.isSafeInteger(outLen) || outLen <= 0 || outLen > maxAllowedOutBytes) {
+    return normalizeLegacyCopy();
+  }
+  const out = new Uint8Array(outLen);
+  out.set(dbBytes.subarray(0, Math.min(dbBytes.length, outLen)), 0);
+
+  for (const [pageNumber, dataOffset] of committedPages.entries()) {
+    if (pageNumber < 1 || pageNumber > finalDbPages) continue;
+    const dest = (pageNumber - 1) * pageSize;
+    if (dest + pageSize <= out.length) {
+      out.set(walBytes.subarray(dataOffset, dataOffset + pageSize), dest);
+    }
+  }
+  if (out.length >= 20) {
+    out[18] = 1;
+    out[19] = 1;
+  }
+  return out;
+}
+
+export function readSqliteFileWithWal(filePath) {
+  const dbBuf = readFileSync(filePath);
+  const dbBytes = new Uint8Array(dbBuf.buffer, dbBuf.byteOffset, dbBuf.byteLength);
+  const walPath = `${filePath}-wal`;
+  let walBytes = null;
+  if (existsSync(walPath)) {
+    try {
+      const walBuf = readFileSync(walPath);
+      walBytes = new Uint8Array(walBuf.buffer, walBuf.byteOffset, walBuf.byteLength);
+    } catch {
+      walBytes = null;
+    }
+  }
+  return mergeSqliteWalBuffers(dbBytes, walBytes);
+}
+
+// Pure-JS read-only SQLite3 table B-tree reader (zero-dependency fallback for Node 20 without sqlite3/python3).
+function readSqliteVarint(buf, offset) {
+  let value = 0n;
+  for (let i = 0; i < 8; i += 1) {
+    if (offset + i >= buf.length) return null;
+    const byte = buf[offset + i];
+    value = (value << 7n) | BigInt(byte & 0x7f);
+    if ((byte & 0x80) === 0) {
+      return { value: Number(value), nextOffset: offset + i + 1 };
+    }
+  }
+  if (offset + 8 >= buf.length) return null;
+  value = (value << 8n) | BigInt(buf[offset + 8]);
+  return { value: Number(value), nextOffset: offset + 9 };
+}
+
+function readSignedBigEndianInt(buf, offset, byteLen) {
+  if (offset + byteLen > buf.length) return 0;
+  let val = 0n;
+  for (let i = 0; i < byteLen; i += 1) {
+    val = (val << 8n) | BigInt(buf[offset + i]);
+  }
+  const signBit = 1n << BigInt(byteLen * 8 - 1);
+  if ((val & signBit) !== 0n) {
+    val -= 1n << BigInt(byteLen * 8);
+  }
+  return Number(val);
+}
+
+function decodeSqliteRecord(payload) {
+  if (!payload || payload.length === 0) return null;
+  const hdrRes = readSqliteVarint(payload, 0);
+  if (!hdrRes || hdrRes.value < hdrRes.nextOffset || hdrRes.value > payload.length) return null;
+  const headerEnd = hdrRes.value;
+  let pos = hdrRes.nextOffset;
+  const serialTypes = [];
+  while (pos < headerEnd) {
+    const stRes = readSqliteVarint(payload, pos);
+    if (!stRes) return null;
+    serialTypes.push(stRes.value);
+    pos = stRes.nextOffset;
+  }
+  let valPos = headerEnd;
+  const values = [];
+  for (const st of serialTypes) {
+    if (st === 0) {
+      values.push(null);
+    } else if (st === 1) {
+      values.push(readSignedBigEndianInt(payload, valPos, 1));
+      valPos += 1;
+    } else if (st === 2) {
+      values.push(readSignedBigEndianInt(payload, valPos, 2));
+      valPos += 2;
+    } else if (st === 3) {
+      values.push(readSignedBigEndianInt(payload, valPos, 3));
+      valPos += 3;
+    } else if (st === 4) {
+      values.push(readSignedBigEndianInt(payload, valPos, 4));
+      valPos += 4;
+    } else if (st === 5) {
+      values.push(readSignedBigEndianInt(payload, valPos, 6));
+      valPos += 6;
+    } else if (st === 6) {
+      values.push(readSignedBigEndianInt(payload, valPos, 8));
+      valPos += 8;
+    } else if (st === 7) {
+      if (valPos + 8 > payload.length) return null;
+      const dv = new DataView(payload.buffer, payload.byteOffset + valPos, 8);
+      values.push(dv.getFloat64(0, false));
+      valPos += 8;
+    } else if (st === 8) {
+      values.push(0);
+    } else if (st === 9) {
+      values.push(1);
+    } else if (st >= 12 && st % 2 === 0) {
+      const len = (st - 12) / 2;
+      if (valPos + len > payload.length) return null;
+      values.push(Buffer.from(payload.subarray(valPos, valPos + len)));
+      valPos += len;
+    } else if (st >= 13 && st % 2 === 1) {
+      const len = (st - 13) / 2;
+      if (valPos + len > payload.length) return null;
+      values.push(Buffer.from(payload.subarray(valPos, valPos + len)).toString("utf8"));
+      valPos += len;
+    } else {
+      values.push(null);
+    }
+  }
+  return values;
+}
+
+function parseCreateTableColumns(createSql) {
+  if (typeof createSql !== "string") return [];
+  const openIdx = createSql.indexOf("(");
+  const closeIdx = createSql.lastIndexOf(")");
+  if (openIdx === -1 || closeIdx <= openIdx) return [];
+  const body = createSql.slice(openIdx + 1, closeIdx);
+  const defs = [];
+  let cur = "";
+  let depth = 0;
+  let quote = "";
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (quote) {
+      cur += ch;
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "'" || ch === "\"" || ch === "`") {
+      quote = ch;
+      cur += ch;
+    } else if (ch === "(") {
+      depth += 1;
+      cur += ch;
+    } else if (ch === ")") {
+      depth = Math.max(0, depth - 1);
+      cur += ch;
+    } else if (ch === "," && depth === 0) {
+      defs.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) defs.push(cur.trim());
+
+  const cols = [];
+  for (const rawDef of defs) {
+    if (!rawDef) continue;
+    const upper = rawDef.toUpperCase();
+    if (/^(?:PRIMARY\s+KEY|UNIQUE|CHECK|FOREIGN\s+KEY|CONSTRAINT)\b/.test(upper)) continue;
+    const nameMatch = rawDef.match(/^(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_$]*))/);
+    if (!nameMatch) continue;
+    const name = (nameMatch[1] || nameMatch[2] || nameMatch[3] || nameMatch[4] || "").toLowerCase();
+    const isIntPk = /\bINTEGER\s+PRIMARY\s+KEY\b/i.test(rawDef) && !/\bDESC\b/i.test(rawDef);
+    cols.push({ name, isIntPk });
+  }
+  return cols;
+}
+
+export function scanSqliteBtreeTable(dbBytes, rootPage, onRow) {
+  if (!(dbBytes instanceof Uint8Array) || dbBytes.length < 100) return false;
+  const magic = Buffer.from(dbBytes.subarray(0, 16)).toString("ascii");
+  if (magic !== "SQLite format 3\0") return false;
+  const pageSize = readSqlitePageSize(dbBytes);
+  if (!pageSize) return false;
+  const reserved = dbBytes[20];
+  const usableSize = pageSize - reserved;
+  if (usableSize < 480) return false;
+  const maxPageNum = Math.floor(dbBytes.length / pageSize);
+  const visited = new Set();
+
+  const readPayloadWithOverflow = (pageBuf, localOffset, payloadLen) => {
+    const X = usableSize - 35;
+    if (payloadLen <= X) {
+      if (localOffset + payloadLen > pageBuf.length) return null;
+      return pageBuf.subarray(localOffset, localOffset + payloadLen);
+    }
+    const M = Math.floor(((usableSize - 12) * 32) / 255) - 23;
+    const K = M + ((payloadLen - M) % (usableSize - 4));
+    const localLen = K <= X ? K : M;
+    if (localOffset + localLen + 4 > pageBuf.length) return null;
+    const out = Buffer.allocUnsafe(payloadLen);
+    out.set(pageBuf.subarray(localOffset, localOffset + localLen), 0);
+    let written = localLen;
+    let nextOverflow = new DataView(pageBuf.buffer, pageBuf.byteOffset + localOffset + localLen, 4).getUint32(0, false);
+    let hops = 0;
+    const maxHops = Math.ceil(payloadLen / Math.max(1, usableSize - 4)) + 4;
+    while (written < payloadLen && nextOverflow >= 1 && nextOverflow <= maxPageNum && hops < maxHops) {
+      hops += 1;
+      const ovStart = (nextOverflow - 1) * pageSize;
+      if (ovStart + usableSize > dbBytes.length) return null;
+      const ovPage = dbBytes.subarray(ovStart, ovStart + usableSize);
+      const nextPtr = new DataView(ovPage.buffer, ovPage.byteOffset, 4).getUint32(0, false);
+      const take = Math.min(usableSize - 4, payloadLen - written);
+      out.set(ovPage.subarray(4, 4 + take), written);
+      written += take;
+      nextOverflow = nextPtr;
+    }
+    return written === payloadLen ? out : null;
+  };
+
+  const walkPage = (pageNum) => {
+    if (!Number.isInteger(pageNum) || pageNum < 1 || pageNum > maxPageNum || visited.has(pageNum)) return;
+    visited.add(pageNum);
+    const pageStart = (pageNum - 1) * pageSize;
+    if (pageStart + pageSize > dbBytes.length) return;
+    const pageBuf = dbBytes.subarray(pageStart, pageStart + pageSize);
+    const hdrOff = pageNum === 1 ? 100 : 0;
+    const pageType = pageBuf[hdrOff];
+    const dv = new DataView(pageBuf.buffer, pageBuf.byteOffset, pageBuf.byteLength);
+    const cellCount = dv.getUint16(hdrOff + 3, false);
+
+    if (pageType === 0x05) {
+      // Interior table B-tree page
+      const rightMost = dv.getUint32(hdrOff + 8, false);
+      const ptrStart = hdrOff + 12;
+      for (let i = 0; i < cellCount; i += 1) {
+        if (ptrStart + i * 2 + 2 > pageBuf.length) break;
+        const cellOff = dv.getUint16(ptrStart + i * 2, false);
+        if (cellOff + 4 > pageBuf.length) continue;
+        const childPage = dv.getUint32(cellOff, false);
+        walkPage(childPage);
+      }
+      if (rightMost >= 1) walkPage(rightMost);
+    } else if (pageType === 0x0d) {
+      // Leaf table B-tree page
+      const ptrStart = hdrOff + 8;
+      for (let i = 0; i < cellCount; i += 1) {
+        if (ptrStart + i * 2 + 2 > pageBuf.length) break;
+        const cellOff = dv.getUint16(ptrStart + i * 2, false);
+        const lenRes = readSqliteVarint(pageBuf, cellOff);
+        if (!lenRes) continue;
+        const rowIdRes = readSqliteVarint(pageBuf, lenRes.nextOffset);
+        if (!rowIdRes) continue;
+        const payload = readPayloadWithOverflow(pageBuf, rowIdRes.nextOffset, lenRes.value);
+        if (!payload) continue;
+        const cols = decodeSqliteRecord(payload);
+        if (cols) onRow(rowIdRes.value, cols);
+      }
+    }
+  };
+
+  walkPage(rootPage);
+  return true;
+}
+
+export function readAntigravityDbRowsViaPureJs(dbPath) {
+  try {
+    const dbBytes = readSqliteFileWithWal(dbPath);
+    const tables = new Map();
+    const ok = scanSqliteBtreeTable(dbBytes, 1, (_rowid, cols) => {
+      if (cols[0] === "table" && typeof cols[1] === "string" && Number.isInteger(cols[3]) && cols[3] >= 1) {
+        tables.set(cols[1], { rootPage: cols[3], columns: parseCreateTableColumns(cols[4]) });
+      }
+    });
+    if (!ok || (!tables.has("steps") && !tables.has("gen_metadata"))) return null;
+
+    const colVal = (rowid, cols, defs, targetName) => {
+      const idx = defs.findIndex((c) => c.name === targetName);
+      if (idx === -1) return undefined;
+      const val = cols[idx];
+      return val === null && defs[idx].isIntPk ? rowid : val;
+    };
+    const toBuf = (val) => (val instanceof Uint8Array ? Buffer.from(val.buffer, val.byteOffset, val.byteLength) : null);
+
+    const stepsMeta = tables.get("steps");
+    const hasStepTypeFilter = Boolean(
+      stepsMeta
+      && stepsMeta.columns.some((c) => c.name === "step_type")
+      && stepsMeta.columns.some((c) => c.name === "status")
+      && stepsMeta.columns.some((c) => c.name === "metadata"),
+    );
+
+    const stepRows = [];
+    const genRows = [];
+    const trajBlobs = [];
+
+    if (hasStepTypeFilter) {
+      scanSqliteBtreeTable(dbBytes, stepsMeta.rootPage, (rowid, cols) => {
+        const st = Number(colVal(rowid, cols, stepsMeta.columns, "step_type"));
+        const status = Number(colVal(rowid, cols, stepsMeta.columns, "status"));
+        if ((st !== 15 && st !== 23) || (status !== 3 && status !== 5 && status !== 6 && status !== 7)) return;
+        const blob = toBuf(colVal(rowid, cols, stepsMeta.columns, "metadata"));
+        if (!blob) return;
+        const idxRaw = colVal(rowid, cols, stepsMeta.columns, "idx");
+        stepRows.push({ idx: Number.isFinite(Number(idxRaw)) ? Number(idxRaw) : rowid, blob });
+      });
+      if (tables.has("trajectory_metadata_blob")) {
+        const trajMeta = tables.get("trajectory_metadata_blob");
+        scanSqliteBtreeTable(dbBytes, trajMeta.rootPage, (rowid, cols) => {
+          const blob = toBuf(colVal(rowid, cols, trajMeta.columns, "data"));
+          if (blob) trajBlobs.push(blob);
+        });
+      }
+      return { fastStepsOnly: true, genRows, stepRows, trajBlobs };
+    }
+
+    if (tables.has("gen_metadata")) {
+      const genMeta = tables.get("gen_metadata");
+      scanSqliteBtreeTable(dbBytes, genMeta.rootPage, (rowid, cols) => {
+        const blob = toBuf(colVal(rowid, cols, genMeta.columns, "data"));
+        if (!blob) return;
+        const idxRaw = colVal(rowid, cols, genMeta.columns, "idx");
+        genRows.push({ idx: Number.isFinite(Number(idxRaw)) ? Number(idxRaw) : rowid, blob });
+      });
+    }
+    if (stepsMeta && stepsMeta.columns.some((c) => c.name === "metadata")) {
+      scanSqliteBtreeTable(dbBytes, stepsMeta.rootPage, (rowid, cols) => {
+        const blob = toBuf(colVal(rowid, cols, stepsMeta.columns, "metadata"));
+        if (!blob) return;
+        const idxRaw = colVal(rowid, cols, stepsMeta.columns, "idx");
+        stepRows.push({ idx: Number.isFinite(Number(idxRaw)) ? Number(idxRaw) : rowid, blob });
+      });
+    }
+    if (tables.has("trajectory_metadata_blob")) {
+      const trajMeta = tables.get("trajectory_metadata_blob");
+      scanSqliteBtreeTable(dbBytes, trajMeta.rootPage, (rowid, cols) => {
+        const blob = toBuf(colVal(rowid, cols, trajMeta.columns, "data"));
+        if (blob) trajBlobs.push(blob);
+      });
+    }
+    return { fastStepsOnly: false, genRows, stepRows, trajBlobs };
+  } catch {
+    return null;
+  }
 }
 
 function readProtoVarint(buf, startPos) {
@@ -903,9 +1472,14 @@ function parseProtoStepMetadata(blob) {
   const usageBlob = protoFieldBytes(fields, 9);
   const usage = usageBlob ? parseProtoModelUsage(usageBlob) : null;
   const retryUsages = dropPrimaryUsageMirror(usage, parseProtoRetryUsages(fields, 28));
-  const tsBlob = protoFieldBytes(fields, 8) || protoFieldBytes(fields, 1);
-  const timestampMs = tsBlob ? parseProtoTimestampMs(tsBlob) : null;
-  return { usage, retryUsages, timestampMs };
+  // Align with Antigravity step metadata timestamp fallback order: field 8 -> field 7 -> field 1
+  const timestampMs =
+    parseProtoTimestampMs(protoFieldBytes(fields, 8))
+    ?? parseProtoTimestampMs(protoFieldBytes(fields, 7))
+    ?? parseProtoTimestampMs(protoFieldBytes(fields, 1))
+    ?? null;
+  const fingerprint = createHash("sha256").update(blob).digest("base64url").slice(0, 22);
+  return { usage, retryUsages, timestampMs, fingerprint };
 }
 
 function parseProtoTrajectoryTimestampMs(blob) {
@@ -937,6 +1511,7 @@ function deduplicateAntigravityUsageEvents(events) {
       target.timestampMs = dup.timestampMs;
       target.timestampRank = dup.timestampRank;
     }
+    if (!target.fingerprint && dup.fingerprint) target.fingerprint = dup.fingerprint;
     for (const id of dup.identities) {
       if (!target.identities.includes(id)) target.identities.push(id);
     }
@@ -972,23 +1547,37 @@ function deduplicateAntigravityUsageEvents(events) {
 }
 
 async function readAntigravityDbRowsViaCli(dbPath) {
-  const runHexQuery = async (sqlText) => {
+  if (cliSqliteAvailable === false) return null;
+  const runSql = async (sqlText) => {
+    const baseArgs = ["-separator", "|", dbPath, sqlText];
+    const args = cliSqliteSupportsReadonly ? ["-readonly", ...baseArgs] : baseArgs;
     try {
-      const { stdout } = await execFileBounded(
-        "sqlite3",
-        ["-readonly", "-separator", "|", dbPath, sqlText],
-        { timeout: 2500 },
-      );
+      const { stdout } = await execFileBounded("sqlite3", args, { timeout: 3000, maxBuffer: 32 * 1024 * 1024 });
+      cliSqliteAvailable = true;
       return stdout.split(/\r?\n/).filter(Boolean);
-    } catch {
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        cliSqliteAvailable = false;
+        return null;
+      }
+      if (cliSqliteSupportsReadonly && /unknown option|readonly/i.test(String(err?.stderr || err?.message || ""))) {
+        cliSqliteSupportsReadonly = false;
+        try {
+          const { stdout } = await execFileBounded("sqlite3", baseArgs, { timeout: 3000, maxBuffer: 32 * 1024 * 1024 });
+          cliSqliteAvailable = true;
+          return stdout.split(/\r?\n/).filter(Boolean);
+        } catch {
+          return null;
+        }
+      }
       return null;
     }
   };
-  const tableLines = await runHexQuery("SELECT name FROM sqlite_master WHERE type='table'");
-  if (!tableLines) return null;
-  const tables = new Set(tableLines.map((l) => l.trim()));
-  if (!tables.has("gen_metadata")) return null;
 
+  // Fast single-invocation path for modern Antigravity DBs (`steps` with `step_type` + `status`)
+  const fastLines = await runSql(
+    "SELECT idx, hex(metadata) FROM steps WHERE step_type IN (15, 23) AND status IN (3, 5, 6, 7) AND metadata IS NOT NULL ORDER BY idx ASC;",
+  );
   const parsePairRows = (lines) => {
     const out = [];
     for (const line of lines || []) {
@@ -1001,71 +1590,183 @@ async function readAntigravityDbRowsViaCli(dbPath) {
     }
     return out;
   };
+  if (fastLines !== null) {
+    return { fastStepsOnly: true, genRows: [], stepRows: parsePairRows(fastLines), trajBlobs: [] };
+  }
+  if (cliSqliteAvailable === false) return null;
 
-  const genLines = await runHexQuery("SELECT idx, hex(data) FROM gen_metadata ORDER BY idx ASC");
-  if (!genLines) return null;
+  // Fallback for older / custom schemas without step_type/status columns
+  const tableLines = await runSql("SELECT name FROM sqlite_master WHERE type='table'");
+  if (!tableLines) return null;
+  const tables = new Set(tableLines.map((l) => l.trim()));
+  if (!tables.has("gen_metadata") && !tables.has("steps")) return null;
+
+  const genLines = tables.has("gen_metadata")
+    ? await runSql("SELECT idx, hex(data) FROM gen_metadata ORDER BY idx ASC")
+    : [];
   const stepLines = tables.has("steps")
-    ? await runHexQuery("SELECT idx, hex(metadata) FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC")
+    ? await runSql("SELECT idx, hex(metadata) FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC")
     : [];
   const trajLines = tables.has("trajectory_metadata_blob")
-    ? await runHexQuery("SELECT hex(data) FROM trajectory_metadata_blob ORDER BY rowid ASC")
+    ? await runSql("SELECT hex(data) FROM trajectory_metadata_blob ORDER BY rowid ASC")
     : [];
 
   return {
+    fastStepsOnly: false,
     genRows: parsePairRows(genLines),
     stepRows: parsePairRows(stepLines),
     trajBlobs: (trajLines || []).map((h) => h.trim()).filter(Boolean).map((h) => Buffer.from(h, "hex")),
   };
 }
 
+const PY_SQLITE_READ_SCRIPT = [
+  "import json, sqlite3, sys",
+  "p = sys.argv[1]",
+  "con = sqlite3.connect(f'file:{p}?mode=ro', uri=True, timeout=1.5)",
+  "cur = con.cursor()",
+  "tables = {r[0] for r in cur.execute(\"SELECT name FROM sqlite_master WHERE type='table'\")}",
+  "out = {'fastStepsOnly': False, 'genRows': [], 'stepRows': [], 'trajBlobs': []}",
+  "if 'steps' in tables:",
+  "  cols = {r[1] for r in cur.execute('PRAGMA table_info(steps)')}",
+  "  if {'step_type', 'status', 'metadata'}.issubset(cols):",
+  "    out['fastStepsOnly'] = True",
+  "    out['stepRows'] = [[r[0], r[1].hex()] for r in cur.execute('SELECT idx, metadata FROM steps WHERE step_type IN (15, 23) AND status IN (3, 5, 6, 7) AND metadata IS NOT NULL ORDER BY idx ASC') if r[1]]",
+  "  elif 'metadata' in cols:",
+  "    out['stepRows'] = [[r[0], r[1].hex()] for r in cur.execute('SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC') if r[1]]",
+  "if not out['fastStepsOnly'] and 'gen_metadata' in tables:",
+  "  out['genRows'] = [[r[0], r[1].hex()] for r in cur.execute('SELECT idx, data FROM gen_metadata ORDER BY idx ASC') if r[1]]",
+  "if 'trajectory_metadata_blob' in tables and not out['fastStepsOnly']:",
+  "  out['trajBlobs'] = [r[0].hex() for r in cur.execute('SELECT data FROM trajectory_metadata_blob ORDER BY rowid ASC') if r[0]]",
+  "con.close()",
+  "print(json.dumps(out))",
+].join("\n");
+
+async function readAntigravityDbRowsViaPython(dbPath) {
+  if (pythonSqliteBin === null) return null;
+  const candidates = pythonSqliteBin ? [pythonSqliteBin] : (process.platform === "win32" ? ["python", "python3"] : ["python3", "python"]);
+  let anyFound = false;
+  for (const bin of candidates) {
+    try {
+      const { stdout } = await execFileBounded(bin, ["-c", PY_SQLITE_READ_SCRIPT, dbPath], {
+        timeout: 3000,
+        maxBuffer: 32 * 1024 * 1024,
+        windowsHide: true,
+      });
+      pythonSqliteBin = bin;
+      anyFound = true;
+      const parsed = JSON.parse(stdout);
+      if (!parsed || typeof parsed !== "object") return null;
+      return {
+        fastStepsOnly: Boolean(parsed.fastStepsOnly),
+        genRows: (parsed.genRows || []).map(([idx, hex]) => ({ idx: Number(idx), blob: Buffer.from(hex, "hex") })),
+        stepRows: (parsed.stepRows || []).map(([idx, hex]) => ({ idx: Number(idx), blob: Buffer.from(hex, "hex") })),
+        trajBlobs: (parsed.trajBlobs || []).map((hex) => Buffer.from(hex, "hex")),
+      };
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        anyFound = true;
+        pythonSqliteBin = bin;
+        return null;
+      }
+    }
+  }
+  if (!anyFound) pythonSqliteBin = null;
+  return null;
+}
+
+function queryNativeDatabaseRows(db) {
+  const tables = new Set(
+    db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => String(r.name)),
+  );
+  if (!tables.has("steps") && !tables.has("gen_metadata")) return null;
+
+  const toBuf = (val) => (val instanceof Uint8Array ? Buffer.from(val.buffer, val.byteOffset, val.byteLength) : null);
+
+  if (tables.has("steps")) {
+    const stepCols = new Set(db.prepare("PRAGMA table_info(steps)").all().map((r) => String(r.name)));
+    if (stepCols.has("step_type") && stepCols.has("status") && stepCols.has("metadata")) {
+      const stepRows = db.prepare(STEP_USAGE_SQL).all()
+        .map((r) => ({ idx: Number(r.idx), blob: toBuf(r.metadata) }))
+        .filter((r) => Number.isFinite(r.idx) && r.blob);
+      const trajBlobs = tables.has("trajectory_metadata_blob") && stepRows.length > 0
+        ? db.prepare("SELECT data FROM trajectory_metadata_blob ORDER BY rowid ASC LIMIT 1").all()
+            .map((r) => toBuf(r.data))
+            .filter(Boolean)
+        : [];
+      return { fastStepsOnly: true, genRows: [], stepRows, trajBlobs };
+    }
+  }
+
+  const genRows = tables.has("gen_metadata")
+    ? db.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx ASC").all()
+        .map((r) => ({ idx: Number(r.idx), blob: toBuf(r.data) }))
+        .filter((r) => Number.isFinite(r.idx) && r.blob)
+    : [];
+  const stepRows = tables.has("steps")
+    ? db.prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC").all()
+        .map((r) => ({ idx: Number(r.idx), blob: toBuf(r.metadata) }))
+        .filter((r) => Number.isFinite(r.idx) && r.blob)
+    : [];
+  const trajBlobs = tables.has("trajectory_metadata_blob")
+    ? db.prepare("SELECT data FROM trajectory_metadata_blob ORDER BY rowid ASC").all()
+        .map((r) => toBuf(r.data))
+        .filter(Boolean)
+    : [];
+  return { fastStepsOnly: false, genRows, stepRows, trajBlobs };
+}
+
 function readAntigravityDbRowsViaNative(dbPath, DatabaseSync) {
   let db = null;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 500 });
-    const pageRow = db.prepare("PRAGMA page_count").get();
-    const pageCount = Number(pageRow?.page_count ?? Object.values(pageRow || {})[0] ?? 0);
-    if (!Number.isFinite(pageCount) || pageCount <= 0) return null;
-
-    const tables = new Set(
-      db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => String(r.name)),
-    );
-    if (!tables.has("gen_metadata")) return null;
-
-    const toBuf = (val) => (val instanceof Uint8Array ? Buffer.from(val.buffer, val.byteOffset, val.byteLength) : null);
-    const genRows = db.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx ASC").all()
-      .map((r) => ({ idx: Number(r.idx), blob: toBuf(r.data) }))
-      .filter((r) => Number.isFinite(r.idx) && r.blob);
-    const stepRows = tables.has("steps")
-      ? db.prepare("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC").all()
-          .map((r) => ({ idx: Number(r.idx), blob: toBuf(r.metadata) }))
-          .filter((r) => Number.isFinite(r.idx) && r.blob)
-      : [];
-    const trajBlobs = tables.has("trajectory_metadata_blob")
-      ? db.prepare("SELECT data FROM trajectory_metadata_blob ORDER BY rowid ASC").all()
-          .map((r) => toBuf(r.data))
-          .filter(Boolean)
-      : [];
-    return { genRows, stepRows, trajBlobs };
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 });
+    return queryNativeDatabaseRows(db);
   } catch {
-    return null;
+    // Retry via pure-JS WAL-merged snapshot if direct readOnly open hit WAL/shm lock or permission error
+    let snapPath = "";
+    let snapDb = null;
+    try {
+      const merged = readSqliteFileWithWal(dbPath);
+      if (!merged || merged.length < 100) return null;
+      snapPath = join(os.tmpdir(), `agy-snap-${process.pid}-${randomBytes(6).toString("hex")}.db`);
+      writeFileSync(snapPath, merged, { mode: 0o600 });
+      snapDb = new DatabaseSync(snapPath, { readOnly: true, timeout: 1000 });
+      return queryNativeDatabaseRows(snapDb);
+    } catch {
+      return null;
+    } finally {
+      try { snapDb?.close(); } catch { /* ignore */ }
+      if (snapPath) {
+        try { rmSync(snapPath, { force: true }); } catch { /* ignore */ }
+      }
+    }
   } finally {
     try { db?.close(); } catch { /* ignore */ }
   }
 }
 
+async function readAntigravityDbRows(dbPath, sqliteMod) {
+  if (sqliteMod?.DatabaseSync) {
+    return readAntigravityDbRowsViaNative(dbPath, sqliteMod.DatabaseSync);
+  }
+  // Node 20 fallback chain: single-query sqlite3 CLI -> python3 sqlite3 -> pure-JS WAL + B-tree reader
+  const fromCli = await readAntigravityDbRowsViaCli(dbPath);
+  if (fromCli) return fromCli;
+  const fromPy = await readAntigravityDbRowsViaPython(dbPath);
+  if (fromPy) return fromPy;
+  return readAntigravityDbRowsViaPureJs(dbPath);
+}
+
 export async function parseAntigravitySqliteDb(
   dbPath,
-  { sessionId = null, cutoffKey = "", minuteCutoffKey = "", minutesOut = null, sqliteMod = undefined } = {},
+  { sessionId = null, cutoffKey = "", minuteCutoffKey = "", minutesOut = null, entriesOut = null, sqliteMod = undefined } = {},
 ) {
   const mod = sqliteMod !== undefined ? sqliteMod : await loadNodeSqlite();
-  const rows = mod?.DatabaseSync
-    ? readAntigravityDbRowsViaNative(dbPath, mod.DatabaseSync)
-    : await readAntigravityDbRowsViaCli(dbPath);
+  const rows = await readAntigravityDbRows(dbPath, mod);
   if (!rows) return null;
 
   const sid = sessionId || basename(dbPath, ".db") || "unknown";
   let trajectoryTimestampMs = null;
-  for (const blob of rows.trajBlobs) {
+  for (const blob of rows.trajBlobs || []) {
     const candidate = parseProtoTrajectoryTimestampMs(blob);
     if (candidate !== null) {
       trajectoryTimestampMs = candidate;
@@ -1074,14 +1775,16 @@ export async function parseAntigravitySqliteDb(
   }
 
   const parsedSteps = [];
-  for (const row of rows.stepRows) {
+  for (const row of rows.stepRows || []) {
     const meta = parseProtoStepMetadata(row.blob);
     if (meta) parsedSteps.push({ idx: row.idx, meta });
   }
   const parsedGens = [];
-  for (const row of rows.genRows) {
-    const meta = parseProtoGeneratorMetadata(row.blob);
-    if (meta) parsedGens.push({ idx: row.idx, meta });
+  if (!rows.fastStepsOnly) {
+    for (const row of rows.genRows || []) {
+      const meta = parseProtoGeneratorMetadata(row.blob);
+      if (meta) parsedGens.push({ idx: row.idx, meta });
+    }
   }
 
   const genIdentities = (idx, stepIndices) => (
@@ -1090,7 +1793,7 @@ export async function parseAntigravitySqliteDb(
       : [`gen:${sid}:${idx}`]
   );
 
-  // Build earliest timestamp lookup per identity (matches ccusage Antigravity parser)
+  // Build earliest timestamp lookup per identity
   const identityTimestamps = new Map();
   const recordIdentityTs = (id, tsMs, rank) => {
     const prev = identityTimestamps.get(id);
@@ -1114,7 +1817,7 @@ export async function parseAntigravitySqliteDb(
   }
 
   const events = [];
-  const pushUsage = (usage, tsMs, fallbackIds) => {
+  const pushUsage = (usage, tsMs, fallbackIds, fingerprint = "") => {
     if (!usage || !usage.tokenBearing) return;
     const identities = usage.identityKeys.length > 0 ? [...usage.identityKeys] : [...fallbackIds];
     let resolvedTs = tsMs !== null ? { tsMs, rank: 3 } : null;
@@ -1147,16 +1850,17 @@ export async function parseAntigravitySqliteDb(
       reasoningTokens,
       totalOutputTokens,
       identities,
+      fingerprint,
     });
   };
 
   for (const { idx, meta } of parsedSteps) {
-    pushUsage(meta.usage, meta.timestampMs, [`step:${sid}:${idx}`]);
-    for (const retry of meta.retryUsages) pushUsage(retry, meta.timestampMs, []);
+    pushUsage(meta.usage, meta.timestampMs, [`step:${sid}:${idx}`], meta.fingerprint);
+    for (const retry of meta.retryUsages) pushUsage(retry, meta.timestampMs, [], "");
   }
   for (const { idx, meta } of parsedGens) {
-    pushUsage(meta.usage, meta.timestampMs, genIdentities(idx, meta.stepIndices));
-    for (const retry of meta.retryUsages) pushUsage(retry, meta.timestampMs, []);
+    pushUsage(meta.usage, meta.timestampMs, genIdentities(idx, meta.stepIndices), "");
+    for (const retry of meta.retryUsages) pushUsage(retry, meta.timestampMs, [], "");
   }
 
   const deduped = deduplicateAntigravityUsageEvents(events);
@@ -1173,13 +1877,315 @@ export async function parseAntigravitySqliteDb(
     bucket.freshTokens += fresh;
     bucket.cacheReadTokens += cacheRead;
     daily[dayKey] = bucket;
-    if (minutesOut && (!minuteCutoffKey || dayKey >= minuteCutoffKey)) {
-      const minKey = String(Math.floor(ev.timestampMs / 60_000));
+    const minKey = (!minuteCutoffKey || dayKey >= minuteCutoffKey) ? String(Math.floor(ev.timestampMs / 60_000)) : "";
+    if (minutesOut && minKey) {
       const dayMins = minutesOut[dayKey] || (minutesOut[dayKey] = {});
       dayMins[minKey] = (dayMins[minKey] || 0) + total;
     }
+    if (Array.isArray(entriesOut)) {
+      entriesOut.push({
+        ts: ev.timestampMs,
+        day: dayKey,
+        min: minKey,
+        total,
+        fresh,
+        cacheRead,
+        fp: ev.fingerprint || "",
+      });
+    }
   }
   return daily;
+}
+
+// Read-only local active account detection across Desktop App, IDE, CLI, and hosted frontends.
+// Extracts ONLY normalized lowercase email addresses in memory (zero OS Keychain prompts, never logs/stores tokens).
+const EMAIL_BASIC_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const NON_OAUTH_HOSTED_AUTH_TYPES = new Set([
+  "gemini-api-key",
+  "agent-platform",
+  "vertex-ai",
+  "api-key",
+]);
+
+function normalizeLocalEmail(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  return s && EMAIL_BASIC_RE.test(s) ? s : "";
+}
+
+function decodeJwtEmailPayloadOnly(jwt) {
+  if (typeof jwt !== "string" || !jwt.includes(".")) return "";
+  const parts = jwt.trim().split(".");
+  if (parts.length < 2 || !parts[1]) return "";
+  try {
+    const claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    return normalizeLocalEmail(claims?.email || "");
+  } catch {
+    return "";
+  }
+}
+
+function safeMtimeMsSync(filePath) {
+  try {
+    return statSync(filePath).mtimeMs || 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function readEmailFromOAuthTokenFile(tokPath) {
+  if (!tokPath || !existsSync(tokPath)) return { email: "", mtimeMs: 0 };
+  try {
+    let raw = readFileSync(tokPath, "utf8").trim();
+    if (raw.startsWith("go-keyring-base64:")) {
+      raw = Buffer.from(raw.slice("go-keyring-base64:".length), "base64").toString("utf8").trim();
+    } else if (raw.startsWith("go-keyring-encoded:")) {
+      const hex = raw.slice("go-keyring-encoded:".length);
+      if (/^(?:[\da-f]{2})+$/i.test(hex)) {
+        raw = Buffer.from(hex, "hex").toString("utf8").trim();
+      }
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return { email: "", mtimeMs: 0 };
+    const email =
+      normalizeLocalEmail(parsed.id_token_email || parsed.email || parsed.token?.email || "")
+      || decodeJwtEmailPayloadOnly(parsed.id_token || parsed.token?.id_token || "");
+    return { email, mtimeMs: email ? safeMtimeMsSync(tokPath) : 0 };
+  } catch {
+    return { email: "", mtimeMs: 0 };
+  }
+}
+
+export function inspectHostedRootAuth(conversationsDir) {
+  if (!conversationsDir) return { kind: "unverified", authType: "", email: null };
+  const appDataDir = dirname(conversationsDir);
+  let authType = "";
+  const settingsPath = join(appDataDir, "settings.json");
+  if (existsSync(settingsPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(settingsPath, "utf8"));
+      const rawType = String(parsed?.auth?.type || "").trim().toLowerCase();
+      if (rawType) {
+        authType = rawType;
+        if (NON_OAUTH_HOSTED_AUTH_TYPES.has(rawType)) {
+          return { kind: "non-oauth", authType: rawType, email: null };
+        }
+      }
+    } catch {
+      // Ignore malformed settings.json
+    }
+  }
+
+  let best = { email: "", mtimeMs: 0 };
+  for (const filename of ["antigravity-oauth-token", "acp_token.json"]) {
+    const res = readEmailFromOAuthTokenFile(join(appDataDir, filename));
+    if (res.email && res.mtimeMs >= best.mtimeMs) best = res;
+  }
+  if (best.email) {
+    return { kind: "oauth", authType: authType || "oauth", email: best.email };
+  }
+  return { kind: "unverified", authType, email: null };
+}
+
+function readEmailFromDesktopAppStorage(filePath) {
+  if (!filePath || !existsSync(filePath)) return { email: "", mtimeMs: 0 };
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+    if (!parsed || typeof parsed !== "object") return { email: "", mtimeMs: 0 };
+    const email = normalizeLocalEmail(
+      parsed["agy.onboarding.lastLoginUsername"]
+      || parsed["agy.auth.email"]
+      || parsed.email
+      || parsed.userEmail
+      || parsed.account?.email
+      || "",
+    );
+    return { email, mtimeMs: email ? safeMtimeMsSync(filePath) : 0 };
+  } catch {
+    return { email: "", mtimeMs: 0 };
+  }
+}
+
+function extractEmailFromIdeStateValues(readValue) {
+  const decodeVal = (raw) => {
+    if (raw === null || raw === undefined) return "";
+    if (typeof raw === "string") return raw;
+    if (Buffer.isBuffer(raw) || raw instanceof Uint8Array) return Buffer.from(raw).toString("utf8");
+    return String(raw);
+  };
+  const parseJsonVal = (key) => {
+    const raw = decodeVal(readValue(key));
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+  // Antigravity 2.x standalone IDE (`google.google-antigravity`)
+  const extState = parseJsonVal("google.google-antigravity");
+  if (extState) {
+    let storage = extState["antigravity-storage"];
+    if (typeof storage === "string") {
+      try { storage = JSON.parse(storage); } catch { storage = null; }
+    }
+    const email = normalizeLocalEmail(
+      storage?.["agy.onboarding.lastLoginUsername"]
+      || storage?.["agy.auth.email"]
+      || storage?.email
+      || storage?.userEmail
+      || storage?.account?.email
+      || extState["agy.onboarding.lastLoginUsername"]
+      || extState["agy.auth.email"]
+      || extState.email
+      || extState.account?.email
+      || "",
+    );
+    if (email) return email;
+  }
+  // Antigravity 1.x VS Code fork (`antigravityAuthStatus`)
+  const authStatus = parseJsonVal("antigravityAuthStatus");
+  if (authStatus) {
+    const email = normalizeLocalEmail(authStatus.email || authStatus.account?.email || "");
+    if (email) return email;
+  }
+  return "";
+}
+
+async function readEmailFromIdeStateDb(dbPath, sqliteMod) {
+  if (!dbPath || !existsSync(dbPath)) return "";
+  if (sqliteMod?.DatabaseSync) {
+    let db = null;
+    try {
+      db = new sqliteMod.DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+      const rows = db.prepare(IDE_STATE_AUTH_QUERY).all();
+      const byKey = new Map(rows.map((r) => [String(r?.key || ""), r?.value]));
+      return extractEmailFromIdeStateValues((k) => byKey.get(k));
+    } catch {
+      // Fall through to pure-JS B-tree reader
+    } finally {
+      try { db?.close(); } catch { /* ignore */ }
+    }
+  }
+  try {
+    const bytes = readSqliteFileWithWal(dbPath);
+    let itemRoot = 0;
+    let itemCols = [];
+    scanSqliteBtreeTable(bytes, 1, (_rowid, cols) => {
+      if (cols[0] === "table" && cols[1] === "ItemTable" && Number.isInteger(cols[3])) {
+        itemRoot = cols[3];
+        itemCols = parseCreateTableColumns(cols[4]);
+      }
+    });
+    if (!itemRoot) return "";
+    const keyIdx = itemCols.findIndex((c) => c.name === "key");
+    const valIdx = itemCols.findIndex((c) => c.name === "value");
+    if (keyIdx === -1 || valIdx === -1) return "";
+    const byKey = new Map();
+    scanSqliteBtreeTable(bytes, itemRoot, (_rowid, cols) => {
+      const k = typeof cols[keyIdx] === "string" ? cols[keyIdx] : "";
+      if (k === "google.google-antigravity" || k === "antigravityAuthStatus") {
+        byKey.set(k, cols[valIdx]);
+      }
+    });
+    return extractEmailFromIdeStateValues((k) => byKey.get(k));
+  } catch {
+    return "";
+  }
+}
+
+export async function detectLocalAccountsBySurface({
+  homeDir = os.homedir(),
+  platform = process.platform,
+  env = homeDir === os.homedir() ? process.env : {},
+  expectedAccount = "",
+  sqliteMod = undefined,
+} = {}) {
+  const normExpected = normalizeLocalEmail(expectedAccount);
+  const useEnvDirs = homeDir === os.homedir() || env !== process.env;
+
+  // 1. Antigravity 2.0 Desktop App (`app_storage.json`)
+  let appStoragePaths = [];
+  if (platform === "darwin") {
+    appStoragePaths = [join(homeDir, "Library", "Application Support", "Antigravity", "app_storage.json")];
+  } else if (platform === "win32") {
+    const appData = (useEnvDirs && env.APPDATA) || join(homeDir, "AppData", "Roaming");
+    const localAppData = (useEnvDirs && env.LOCALAPPDATA) || join(homeDir, "AppData", "Local");
+    appStoragePaths = [
+      join(appData, "Antigravity", "app_storage.json"),
+      join(localAppData, "Antigravity", "app_storage.json"),
+    ];
+  } else {
+    const xdg = (useEnvDirs && env.XDG_CONFIG_HOME) || join(homeDir, ".config");
+    appStoragePaths = [join(xdg, "Antigravity", "app_storage.json")];
+  }
+  let desktopApp = null;
+  let desktopAppMtime = 0;
+  for (const p of appStoragePaths) {
+    const res = readEmailFromDesktopAppStorage(p);
+    if (res.email && res.mtimeMs >= desktopAppMtime) {
+      desktopApp = res.email;
+      desktopAppMtime = res.mtimeMs;
+    }
+  }
+
+  // 2. Antigravity 2.x standalone IDE & 1.x VS Code fork (`state.vscdb`)
+  const ideDirNames = ["Antigravity IDE", "Antigravity"];
+  const ideDbPaths = ideDirNames.map((dirName) => {
+    if (platform === "darwin") {
+      return join(homeDir, "Library", "Application Support", dirName, "User", "globalStorage", "state.vscdb");
+    }
+    if (platform === "win32") {
+      const appData = (useEnvDirs && env.APPDATA) || join(homeDir, "AppData", "Roaming");
+      return join(appData, dirName, "User", "globalStorage", "state.vscdb");
+    }
+    const xdg = (useEnvDirs && env.XDG_CONFIG_HOME) || join(homeDir, ".config");
+    return join(xdg, dirName, "User", "globalStorage", "state.vscdb");
+  });
+  const mod = sqliteMod !== undefined ? sqliteMod : await loadNodeSqlite();
+  const ideMatches = [];
+  for (const p of ideDbPaths) {
+    if (!existsSync(p)) continue;
+    const email = await readEmailFromIdeStateDb(p, mod);
+    if (email) ideMatches.push({ email, mtimeMs: safeMtimeMsSync(p) });
+  }
+  let ide = null;
+  let ideMtime = 0;
+  if (ideMatches.length > 0) {
+    const exact = normExpected ? ideMatches.find((m) => m.email === normExpected) : null;
+    const chosen = exact || ideMatches.reduce((best, cur) => (cur.mtimeMs > best.mtimeMs ? cur : best), ideMatches[0]);
+    ide = chosen.email;
+    ideMtime = chosen.mtimeMs;
+  }
+
+  // 3. agy CLI OAuth token files
+  const cliTokenPaths = [
+    join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+    join(homeDir, ".gemini", "jetski-standalone-oauth-token"),
+  ];
+  let cli = null;
+  let cliMtime = 0;
+  for (const p of cliTokenPaths) {
+    const res = readEmailFromOAuthTokenFile(p);
+    if (res.email && res.mtimeMs >= cliMtime) {
+      cli = res.email;
+      cliMtime = res.mtimeMs;
+    }
+  }
+
+  const candidates = [
+    ...(desktopApp ? [{ surface: "desktopApp", email: desktopApp, mtimeMs: desktopAppMtime }] : []),
+    ...(ide ? [{ surface: "ide", email: ide, mtimeMs: ideMtime }] : []),
+    ...(cli ? [{ surface: "cli", email: cli, mtimeMs: cliMtime }] : []),
+  ];
+  let primary = null;
+  if (candidates.length > 0) {
+    const exact = normExpected ? candidates.find((c) => c.email === normExpected) : null;
+    const chosen = exact || candidates.reduce((best, cur) => (cur.mtimeMs > best.mtimeMs ? cur : best), candidates[0]);
+    primary = chosen.email;
+  }
+
+  return { desktopApp, ide, cli, primary };
 }
 
 const WEEKLY_WINDOW_MS = 7 * 86_400_000;
@@ -1222,30 +2228,100 @@ export function sumTokensOnDaySince(minutesByDay, dayKey, startMs) {
   return Math.round(sum);
 }
 
+function parseTranscriptJsonlRecord(line, cutoffKey, minuteCutoffKey, fileDaily, fileMinutes) {
+  if (!line || (!line.includes("\"output_tokens\"") && !line.includes("\"input_tokens\"") && !line.includes("\"cache_read_tokens\""))) {
+    return false;
+  }
+  const obj = JSON.parse(line);
+  const inp = Number(obj.input_tokens);
+  const out = Number(obj.output_tokens);
+  const cacheRead = Number(obj.cache_read_tokens);
+  const cacheWrite = Number(obj.cache_creation_tokens ?? obj.cache_write_tokens ?? 0);
+  const safeInp = Number.isFinite(inp) && inp > 0 ? Math.round(inp) : 0;
+  const safeOut = Number.isFinite(out) && out > 0 ? Math.round(out) : 0;
+  const safeCacheRead = Number.isFinite(cacheRead) && cacheRead > 0 ? Math.round(cacheRead) : 0;
+  const safeCacheWrite = Number.isFinite(cacheWrite) && cacheWrite > 0 ? Math.round(cacheWrite) : 0;
+  const fresh = safeInp + safeOut + safeCacheWrite;
+  const total = fresh + safeCacheRead;
+  if (total <= 0) return true;
+  const dt = typeof obj.created_at === "string" ? new Date(obj.created_at) : null;
+  if (!dt || Number.isNaN(dt.getTime())) return true;
+  const dayKey = formatBeijingDateKey(dt);
+  if (dayKey < cutoffKey) return true;
+  const bucket = fileDaily[dayKey] || { totalTokens: 0, freshTokens: 0, cacheReadTokens: 0 };
+  bucket.totalTokens += total;
+  bucket.freshTokens += fresh;
+  bucket.cacheReadTokens += safeCacheRead;
+  fileDaily[dayKey] = bucket;
+  if (dayKey >= minuteCutoffKey) {
+    const minKey = String(Math.floor(dt.getTime() / 60_000));
+    const dayMins = fileMinutes[dayKey] || (fileMinutes[dayKey] = {});
+    dayMins[minKey] = (dayMins[minKey] || 0) + total;
+  }
+  return true;
+}
+
 // Extracts ONLY numeric token counters (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens)
-// & timestamps from local agy/Orca/IDE transcript.jsonl and Antigravity SQLite `.db` files; never extracts, stores, or uploads message text.
+// & timestamps from local agy/Orca/IDE/Desktop/T3/ACP transcript.jsonl and SQLite `.db` files; never extracts, stores, or uploads message text.
 export async function probeAgyTranscriptTokens(
   paths = defaultAgyStatePaths(),
   cache = new Map(),
   now = new Date(),
-  { excludedSessionIds = null } = {},
+  { excludedSessionIds = null, expectedAccount = "", sqliteMod: sqliteModOverride = undefined } = {},
 ) {
   const excludedSet = excludedSessionIds instanceof Set
     ? excludedSessionIds
     : Array.isArray(excludedSessionIds)
       ? new Set(excludedSessionIds)
       : null;
+  const normExpected = normalizeLocalEmail(expectedAccount);
+
   const orcaBrainDirs = await expandOrcaSubdirs(paths.orcaSessionRoots, "brain");
-  const allBrainDirs = [...(paths.brainDirs || []), ...orcaBrainDirs];
+  const t3BrainDirs = await expandT3Subdirs(paths.t3SessionRoots, "brain");
+  const allBrainDirs = [...(paths.brainDirs || []), ...orcaBrainDirs, ...t3BrainDirs];
   const orcaConvDirs = await expandOrcaSubdirs(paths.orcaSessionRoots, "conversations");
-  const allConvDirs = [...(paths.conversationDirs || []), ...orcaConvDirs];
+  const t3ConvDirs = await expandT3Subdirs(paths.t3SessionRoots, "conversations");
+  const allConvDirs = [...(paths.conversationDirs || []), ...orcaConvDirs, ...t3ConvDirs];
+
   const cutoffMs = now.getTime() - 35 * 86_400_000;
   const cutoffKey = formatBeijingDateKey(new Date(now.getTime() - 34 * 86_400_000));
   const minuteCutoffKey = formatBeijingDateKey(new Date(now.getTime() - 9 * 86_400_000));
 
-  // Deduplicate transcript.jsonl by conversation directory ID in case mirrored dirs exist
+  // Deduplicate physical directories by dev:ino (fallback realpath) so symlinks/aliases are scanned once
+  const dedupeDirs = (dirList) => {
+    const physical = new Map();
+    for (const dir of dirList) {
+      try {
+        const realDir = realpathSync.native ? realpathSync.native(dir) : realpathSync(dir);
+        const surface = inferSurfaceFromPath(realDir);
+        const st = statSync(realDir, { bigint: true });
+        const id = st.ino ? `${st.dev}:${st.ino}` : realDir;
+        const existing = physical.get(id);
+        if (!existing || (isHostedSurface(surface) && !isHostedSurface(existing.surface))) {
+          physical.set(id, { dir, realDir, surface });
+        }
+      } catch {
+        // Directory may not exist
+      }
+    }
+    return [...physical.values()];
+  };
+
+  // Evaluate native dirs first for transcript.jsonl, hosted dirs first for inode reservation
+  const physicalBrainDirs = dedupeDirs(allBrainDirs);
+  const physicalConvDirs = dedupeDirs(allConvDirs).sort(
+    (a, b) => Number(isHostedSurface(b.surface)) - Number(isHostedSurface(a.surface)),
+  );
+
+  // 1. Discover transcript.jsonl files (deduplicated by conversation ID)
   const filesByConvId = new Map();
-  for (const brainDir of allBrainDirs) {
+  for (const { dir: brainDir, realDir, surface } of physicalBrainDirs) {
+    if (isHostedSurface(surface)) {
+      const auth = inspectHostedRootAuth(realDir);
+      if (auth.kind === "non-oauth" || (normExpected && auth.kind === "oauth" && auth.email && auth.email !== normExpected)) {
+        continue;
+      }
+    }
     try {
       const entries = await readdir(brainDir, { withFileTypes: true });
       for (const entry of entries) {
@@ -1256,45 +2332,78 @@ export async function probeAgyTranscriptTokens(
           if (!info.isFile() || info.size === 0 || info.mtimeMs < cutoffMs) continue;
           const prev = filesByConvId.get(entry.name);
           if (!prev || info.mtimeMs > prev.mtimeMs) {
-            filesByConvId.set(entry.name, { path: transcriptPath, mtimeMs: info.mtimeMs, size: info.size });
+            filesByConvId.set(entry.name, { path: transcriptPath, mtimeMs: info.mtimeMs, size: info.size, surface });
           }
         } catch {
-          // Conversation may not have a transcript.jsonl file yet
+          // Conversation may not have transcript.jsonl
         }
       }
     } catch {
-      // Brain directory may not exist
+      // Ignore inaccessible brain dir
     }
   }
 
-  // Discover Antigravity IDE / CLI / Orca SQLite conversation `.db` files (include WAL mtime/size for live freshness)
-  const dbFilesByConvId = new Map();
-  for (const convDir of allConvDirs) {
+  // 2. Discover Antigravity SQLite `.db` files with physical inode dedup, separate WAL stats, & hosted auth filter
+  const seenDbInodes = new Set();
+  const discoveredDbs = [];
+  for (const { dir: convDir, realDir, surface } of physicalConvDirs) {
+    const hosted = isHostedSurface(surface);
+    let rootExcluded = false;
+    if (hosted) {
+      const auth = inspectHostedRootAuth(realDir);
+      if (auth.kind === "non-oauth" || (normExpected && auth.kind === "oauth" && auth.email && auth.email !== normExpected)) {
+        rootExcluded = true;
+      }
+    }
     try {
       const entries = await readdir(convDir, { withFileTypes: true });
+      const names = new Set(entries.map((e) => e.name));
       for (const entry of entries) {
-        if (!entry.isFile() || !entry.name.endsWith(".db")) continue;
+        if (!entry.name.endsWith(".db")) continue;
+        if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+        if (hosted && entry.isSymbolicLink()) continue;
         const dbPath = join(convDir, entry.name);
+        // Reserve inode for migrating/excluded hosted DBs so hardlink aliases in native roots never leak
+        if (rootExcluded || (surface === "orca" && names.has(`${entry.name}.migrating`))) {
+          try {
+            const bi = statSync(dbPath, { bigint: true });
+            seenDbInodes.add(bi.ino ? `${bi.dev}:${bi.ino}` : (realpathSync.native ? realpathSync.native(dbPath) : realpathSync(dbPath)));
+          } catch { /* ignore */ }
+          continue;
+        }
         try {
           const info = await stat(dbPath);
           if (!info.isFile() || info.size === 0) continue;
-          let effectiveMtime = info.mtimeMs;
-          let effectiveSize = info.size;
+          const bi = statSync(dbPath, { bigint: true });
+          const fileId = bi.ino ? `${bi.dev}:${bi.ino}` : (realpathSync.native ? realpathSync.native(dbPath) : realpathSync(dbPath));
+          if (seenDbInodes.has(fileId)) continue;
+          seenDbInodes.add(fileId);
+
+          let walMtimeMs = 0;
+          let walSize = 0;
           try {
             const walInfo = await stat(`${dbPath}-wal`);
-            if (walInfo.isFile()) {
-              effectiveMtime = Math.max(effectiveMtime, walInfo.mtimeMs);
-              effectiveSize += walInfo.size;
+            if (walInfo.isFile() && walInfo.size > 0) {
+              walMtimeMs = walInfo.mtimeMs;
+              walSize = walInfo.size;
             }
           } catch {
-            // No active WAL file
+            // No active WAL sidecar
           }
-          if (effectiveMtime < cutoffMs) continue;
+          const latestMtime = Math.max(info.mtimeMs, walMtimeMs);
+          if (latestMtime < cutoffMs) continue;
           const convId = entry.name.slice(0, -3);
-          const prev = dbFilesByConvId.get(convId);
-          if (!prev || effectiveMtime > prev.mtimeMs) {
-            dbFilesByConvId.set(convId, { path: dbPath, mtimeMs: effectiveMtime, size: effectiveSize });
-          }
+          discoveredDbs.push({
+            convId,
+            path: dbPath,
+            surface,
+            mtimeMs: info.mtimeMs,
+            size: info.size,
+            walMtimeMs,
+            walSize,
+            birthtimeMs: info.birthtimeMs > 0 ? info.birthtimeMs : 0,
+            latestMtime,
+          });
         } catch {
           // Ignore transient db files
         }
@@ -1321,11 +2430,15 @@ export async function probeAgyTranscriptTokens(
   };
 
   const nextCache = new Map();
-  // Merge transcript.jsonl and .db per conversation ID so sessions having both (CLI / Orca) are never double-counted
+  let cacheDirty = false;
+
+  // Per-conversation & per-surface merge so sessions having both transcript.jsonl and .db are never double-counted
+  const perConvSurface = new Map();
   const perConvDaily = new Map();
   const perConvMinutes = new Map();
-  const mergeConvDaily = (convId, srcDaily, srcMinutes) => {
+  const mergeConvDaily = (convId, surface, srcDaily, srcMinutes) => {
     if (!srcDaily) return;
+    if (!perConvSurface.has(convId)) perConvSurface.set(convId, surface);
     let target = perConvDaily.get(convId);
     if (!target) {
       target = {};
@@ -1348,28 +2461,42 @@ export async function probeAgyTranscriptTokens(
         if (dayKey >= minuteCutoffKey) {
           targetMin[dayKey] = srcMinutes?.[dayKey] ? { ...srcMinutes[dayKey] } : null;
         }
+        perConvSurface.set(convId, surface);
       }
     }
   };
 
+  // 3. Parse transcript.jsonl files incrementally
   for (const [convId, fileInfo] of filesByConvId.entries()) {
     const cached = cache instanceof Map ? cache.get(fileInfo.path) : null;
-    const hasCachedMinutes = Boolean(cached && cached.minutesByDay && typeof cached.minutesByDay === "object");
+    const hasValidCache = Boolean(
+      cached
+      && cached.v === SCAN_CACHE_VERSION
+      && cached.minutesByDay
+      && typeof cached.minutesByDay === "object",
+    );
     let fileDaily = null;
     let fileMinutes = null;
     let consumedOffset = 0;
 
-    if (cached && hasCachedMinutes && cached.mtimeMs === fileInfo.mtimeMs && cached.size === fileInfo.size) {
+    if (hasValidCache && cached.mtimeMs === fileInfo.mtimeMs && cached.size === fileInfo.size) {
       fileDaily = cached.daily;
       fileMinutes = cached.minutesByDay;
       consumedOffset = cached.offset ?? fileInfo.size;
     } else {
-      const canReadIncremental = Boolean(cached && hasCachedMinutes && typeof cached.offset === "number" && cached.offset > 0 && fileInfo.size >= cached.offset);
+      cacheDirty = true;
+      const canReadIncremental = Boolean(
+        hasValidCache
+        && typeof cached.offset === "number"
+        && cached.offset > 0
+        && fileInfo.size >= cached.offset,
+      );
       const startOffset = canReadIncremental ? cached.offset : 0;
       fileDaily = canReadIncremental ? cloneDaily(cached.daily) : {};
       fileMinutes = canReadIncremental ? cloneMinutesByDay(cached.minutesByDay) : {};
       consumedOffset = startOffset;
 
+      let readOk = false;
       try {
         const stream = createReadStream(fileInfo.path, { start: startOffset });
         let carry = Buffer.alloc(0);
@@ -1383,107 +2510,209 @@ export async function probeAgyTranscriptTokens(
               const lineBuf = buf.subarray(lineStart, nlIdx);
               consumedOffset += (nlIdx - lineStart) + 1;
               lineStart = nlIdx + 1;
-              const line = lineBuf.toString("utf8");
-              if (!line.includes("\"output_tokens\"")) continue;
               try {
-                const obj = JSON.parse(line);
-                const inp = Number(obj.input_tokens);
-                const out = Number(obj.output_tokens);
-                const cacheRead = Number(obj.cache_read_tokens);
-                const safeInp = Number.isFinite(inp) && inp > 0 ? Math.round(inp) : 0;
-                const safeOut = Number.isFinite(out) && out > 0 ? Math.round(out) : 0;
-                const safeCache = Number.isFinite(cacheRead) && cacheRead > 0 ? Math.round(cacheRead) : 0;
-                const total = safeInp + safeOut + safeCache;
-                if (total <= 0) continue;
-                const dt = typeof obj.created_at === "string" ? new Date(obj.created_at) : null;
-                if (!dt || Number.isNaN(dt.getTime())) continue;
-                const dayKey = formatBeijingDateKey(dt);
-                if (dayKey < cutoffKey) continue;
-                const bucket = fileDaily[dayKey] || { totalTokens: 0, freshTokens: 0, cacheReadTokens: 0 };
-                bucket.totalTokens += total;
-                bucket.freshTokens += safeInp + safeOut;
-                bucket.cacheReadTokens += safeCache;
-                fileDaily[dayKey] = bucket;
-                if (dayKey >= minuteCutoffKey) {
-                  const minKey = String(Math.floor(dt.getTime() / 60_000));
-                  const dayMins = fileMinutes[dayKey] || (fileMinutes[dayKey] = {});
-                  dayMins[minKey] = (dayMins[minKey] || 0) + total;
-                }
+                parseTranscriptJsonlRecord(lineBuf.toString("utf8"), cutoffKey, minuteCutoffKey, fileDaily, fileMinutes);
               } catch {
                 // Ignore malformed JSONL line
               }
             }
             carry = lineStart < buf.length ? Buffer.from(buf.subarray(lineStart)) : Buffer.alloc(0);
           }
-          // Handle final line without trailing newline (leave offset before partial line unless valid JSON)
           if (carry.length > 0) {
             const tail = carry.toString("utf8");
-            if (tail.includes("\"output_tokens\"")) {
+            if (tail.includes("\"output_tokens\"") || tail.includes("\"input_tokens\"") || tail.includes("\"cache_read_tokens\"")) {
               try {
-                const obj = JSON.parse(tail);
-                const inp = Number(obj.input_tokens);
-                const out = Number(obj.output_tokens);
-                const cacheRead = Number(obj.cache_read_tokens);
-                const safeInp = Number.isFinite(inp) && inp > 0 ? Math.round(inp) : 0;
-                const safeOut = Number.isFinite(out) && out > 0 ? Math.round(out) : 0;
-                const safeCache = Number.isFinite(cacheRead) && cacheRead > 0 ? Math.round(cacheRead) : 0;
-                const total = safeInp + safeOut + safeCache;
-                const dt = typeof obj.created_at === "string" ? new Date(obj.created_at) : null;
-                if (total > 0 && dt && !Number.isNaN(dt.getTime())) {
-                  const dayKey = formatBeijingDateKey(dt);
-                  if (dayKey >= cutoffKey) {
-                    const bucket = fileDaily[dayKey] || { totalTokens: 0, freshTokens: 0, cacheReadTokens: 0 };
-                    bucket.totalTokens += total;
-                    bucket.freshTokens += safeInp + safeOut;
-                    bucket.cacheReadTokens += safeCache;
-                    fileDaily[dayKey] = bucket;
-                    if (dayKey >= minuteCutoffKey) {
-                      const minKey = String(Math.floor(dt.getTime() / 60_000));
-                      const dayMins = fileMinutes[dayKey] || (fileMinutes[dayKey] = {});
-                      dayMins[minKey] = (dayMins[minKey] || 0) + total;
-                    }
-                  }
-                }
+                parseTranscriptJsonlRecord(tail, cutoffKey, minuteCutoffKey, fileDaily, fileMinutes);
                 consumedOffset += carry.length;
               } catch {
-                // Partial trailing write in progress; keep consumedOffset before it for next tick
+                // Partial trailing write in progress; leave consumedOffset before it for next tick
               }
             } else {
               consumedOffset += carry.length;
             }
           }
+          readOk = true;
         } finally {
           stream.destroy();
         }
       } catch {
-        // Ignore unreadable transient file
+        // Unreadable transient file: retain previous cached data if present
+        if (hasValidCache) {
+          fileDaily = cached.daily;
+          fileMinutes = cached.minutesByDay;
+          consumedOffset = cached.offset ?? 0;
+        }
       }
+      if (readOk) {
+        nextCache.set(fileInfo.path, {
+          v: SCAN_CACHE_VERSION,
+          mtimeMs: fileInfo.mtimeMs,
+          size: fileInfo.size,
+          offset: consumedOffset,
+          surface: fileInfo.surface,
+          daily: fileDaily,
+          minutesByDay: fileMinutes,
+        });
+      } else if (hasValidCache) {
+        nextCache.set(fileInfo.path, cached);
+      }
+      mergeConvDaily(convId, fileInfo.surface, fileDaily, fileMinutes);
+      continue;
     }
-    nextCache.set(fileInfo.path, { mtimeMs: fileInfo.mtimeMs, size: fileInfo.size, offset: consumedOffset, daily: fileDaily, minutesByDay: fileMinutes });
-    mergeConvDaily(convId, fileDaily, fileMinutes);
+    nextCache.set(fileInfo.path, cached);
+    mergeConvDaily(convId, fileInfo.surface, fileDaily, fileMinutes);
   }
 
-  const sqliteMod = dbFilesByConvId.size > 0 ? await loadNodeSqlite() : null;
-  for (const [convId, dbInfo] of dbFilesByConvId.entries()) {
+  // 4. Parse SQLite `.db` files with 4-tuple WAL-aware cache & never caching failed reads
+  const sqliteMod = sqliteModOverride !== undefined
+    ? sqliteModOverride
+    : (discoveredDbs.length > 0 ? await loadNodeSqlite() : null);
+
+  const parsedDbResults = [];
+  for (const dbInfo of discoveredDbs) {
     const cacheKey = `db:${dbInfo.path}`;
     const cached = cache instanceof Map ? cache.get(cacheKey) : null;
-    const hasCachedMinutes = Boolean(cached && cached.minutesByDay && typeof cached.minutesByDay === "object");
-    let dbDaily = null;
-    let dbMinutes = null;
-    if (cached && hasCachedMinutes && cached.mtimeMs === dbInfo.mtimeMs && cached.size === dbInfo.size) {
-      dbDaily = cached.daily;
-      dbMinutes = cached.minutesByDay;
-    } else {
-      dbMinutes = {};
-      dbDaily = (await parseAntigravitySqliteDb(dbInfo.path, { sessionId: convId, cutoffKey, minuteCutoffKey, minutesOut: dbMinutes, sqliteMod })) || {};
+    const hasValidCache = Boolean(
+      cached
+      && cached.v === SCAN_CACHE_VERSION
+      && cached.daily
+      && typeof cached.daily === "object"
+      && cached.minutesByDay
+      && typeof cached.minutesByDay === "object"
+      && Array.isArray(cached.entries),
+    );
+    if (
+      hasValidCache
+      && cached.mtimeMs === dbInfo.mtimeMs
+      && cached.size === dbInfo.size
+      && (cached.walMtimeMs ?? 0) === dbInfo.walMtimeMs
+      && (cached.walSize ?? 0) === dbInfo.walSize
+    ) {
+      nextCache.set(cacheKey, cached);
+      parsedDbResults.push({ dbInfo, daily: cached.daily, minutesByDay: cached.minutesByDay, entries: cached.entries });
+      continue;
     }
-    nextCache.set(cacheKey, { mtimeMs: dbInfo.mtimeMs, size: dbInfo.size, daily: dbDaily, minutesByDay: dbMinutes });
-    mergeConvDaily(convId, dbDaily, dbMinutes);
+
+    const dbMinutes = {};
+    const dbEntries = [];
+    const parsedDaily = await parseAntigravitySqliteDb(dbInfo.path, {
+      sessionId: dbInfo.convId,
+      cutoffKey,
+      minuteCutoffKey,
+      minutesOut: dbMinutes,
+      entriesOut: dbEntries,
+      sqliteMod,
+    });
+
+    if (parsedDaily === null) {
+      // Read failed (e.g., transient SQLITE_BUSY): NEVER poison cache with empty `{}`; keep prior cache if any
+      if (hasValidCache) {
+        nextCache.set(cacheKey, cached);
+        parsedDbResults.push({ dbInfo, daily: cached.daily, minutesByDay: cached.minutesByDay, entries: cached.entries });
+      }
+      continue;
+    }
+
+    cacheDirty = true;
+    const nextRecord = {
+      v: SCAN_CACHE_VERSION,
+      mtimeMs: dbInfo.mtimeMs,
+      size: dbInfo.size,
+      walMtimeMs: dbInfo.walMtimeMs,
+      walSize: dbInfo.walSize,
+      surface: dbInfo.surface,
+      daily: parsedDaily,
+      minutesByDay: dbMinutes,
+      entries: dbEntries,
+    };
+    nextCache.set(cacheKey, nextRecord);
+    parsedDbResults.push({ dbInfo, daily: parsedDaily, minutesByDay: dbMinutes, entries: dbEntries });
   }
 
+  // 5. Cross-DB step fingerprint deduplication for hosted forks (native DBs take precedence, older hosted parents before forks)
+  const earliestEntryTs = (entries) => {
+    let min = Infinity;
+    for (const e of entries || []) {
+      if (e && Number.isFinite(e.ts) && e.ts > 0 && e.ts < min) min = e.ts;
+    }
+    return min;
+  };
+  parsedDbResults.sort((a, b) => {
+    const aHosted = isHostedSurface(a.dbInfo.surface) ? 1 : 0;
+    const bHosted = isHostedSurface(b.dbInfo.surface) ? 1 : 0;
+    if (aHosted !== bHosted) return aHosted - bHosted;
+    if (a.dbInfo.birthtimeMs > 0 && b.dbInfo.birthtimeMs > 0 && a.dbInfo.birthtimeMs !== b.dbInfo.birthtimeMs) {
+      return a.dbInfo.birthtimeMs - b.dbInfo.birthtimeMs;
+    }
+    const aFirst = earliestEntryTs(a.entries);
+    const bFirst = earliestEntryTs(b.entries);
+    if (aFirst !== bFirst) return aFirst - bFirst;
+    if ((a.entries?.length || 0) !== (b.entries?.length || 0)) {
+      return (a.entries?.length || 0) - (b.entries?.length || 0);
+    }
+    if (a.dbInfo.mtimeMs !== b.dbInfo.mtimeMs) return a.dbInfo.mtimeMs - b.dbInfo.mtimeMs;
+    return a.dbInfo.path.localeCompare(b.dbInfo.path);
+  });
+
+  const liveStepFingerprints = new Set();
+  for (const item of parsedDbResults) {
+    const { dbInfo, entries } = item;
+    if (!isHostedSurface(dbInfo.surface)) {
+      const repeats = new Map();
+      for (const e of entries || []) {
+        if (!e.fp) continue;
+        const ord = repeats.get(e.fp) || 0;
+        repeats.set(e.fp, ord + 1);
+        liveStepFingerprints.add(`${e.fp}:${ord}`);
+      }
+      mergeConvDaily(dbInfo.convId, dbInfo.surface, item.daily, item.minutesByDay);
+      continue;
+    }
+
+    // Hosted DB: exclude steps already counted by a native DB or earlier hosted parent fork
+    const hasFingerprints = (entries || []).some((e) => Boolean(e.fp));
+    if (!hasFingerprints) {
+      mergeConvDaily(dbInfo.convId, dbInfo.surface, item.daily, item.minutesByDay);
+      continue;
+    }
+    const repeats = new Map();
+    const dedupDaily = {};
+    const dedupMinutes = {};
+    for (const e of entries) {
+      if (e.fp) {
+        const ord = repeats.get(e.fp) || 0;
+        repeats.set(e.fp, ord + 1);
+        const key = `${e.fp}:${ord}`;
+        if (liveStepFingerprints.has(key)) continue;
+        liveStepFingerprints.add(key);
+      }
+      if (e.day < cutoffKey || e.total <= 0) continue;
+      const bucket = dedupDaily[e.day] || { totalTokens: 0, freshTokens: 0, cacheReadTokens: 0 };
+      bucket.totalTokens += e.total;
+      bucket.freshTokens += e.fresh;
+      bucket.cacheReadTokens += e.cacheRead;
+      dedupDaily[e.day] = bucket;
+      if (e.min && e.day >= minuteCutoffKey) {
+        const dm = dedupMinutes[e.day] || (dedupMinutes[e.day] = {});
+        dm[e.min] = (dm[e.min] || 0) + e.total;
+      }
+    }
+    mergeConvDaily(dbInfo.convId, dbInfo.surface, dedupDaily, dedupMinutes);
+  }
+
+  // 6. Aggregate total and per-surface daily & minute buckets
   const daily = {};
+  const minutesByDay = {};
+  const bySurface = {};
+  const ensureSurface = (surface) => {
+    if (!bySurface[surface]) bySurface[surface] = { daily: {}, minutesByDay: {} };
+    return bySurface[surface];
+  };
+
   for (const [convId, convDays] of perConvDaily.entries()) {
     if (excludedSet?.has(convId)) continue;
+    const surface = perConvSurface.get(convId) || "cli";
+    const surfBucket = ensureSurface(surface);
     for (const [dayKey, entry] of Object.entries(convDays)) {
       if (dayKey < cutoffKey) continue;
       const dst = daily[dayKey] || { totalTokens: 0, freshTokens: 0, cacheReadTokens: 0 };
@@ -1491,17 +2720,26 @@ export async function probeAgyTranscriptTokens(
       dst.freshTokens += entry.freshTokens;
       dst.cacheReadTokens += entry.cacheReadTokens;
       daily[dayKey] = dst;
+
+      const sDst = surfBucket.daily[dayKey] || { totalTokens: 0, freshTokens: 0, cacheReadTokens: 0 };
+      sDst.totalTokens += entry.totalTokens;
+      sDst.freshTokens += entry.freshTokens;
+      sDst.cacheReadTokens += entry.cacheReadTokens;
+      surfBucket.daily[dayKey] = sDst;
     }
   }
 
-  const minutesByDay = {};
   for (const [convId, convMins] of perConvMinutes.entries()) {
     if (excludedSet?.has(convId)) continue;
+    const surface = perConvSurface.get(convId) || "cli";
+    const surfBucket = ensureSurface(surface);
     for (const [dayKey, dayMins] of Object.entries(convMins)) {
       if (dayKey < minuteCutoffKey || !dayMins) continue;
       const dst = minutesByDay[dayKey] || (minutesByDay[dayKey] = {});
+      const sDst = surfBucket.minutesByDay[dayKey] || (surfBucket.minutesByDay[dayKey] = {});
       for (const [minKey, tok] of Object.entries(dayMins)) {
         dst[minKey] = (dst[minKey] || 0) + tok;
+        sDst[minKey] = (sDst[minKey] || 0) + tok;
       }
     }
   }
@@ -1515,15 +2753,19 @@ export async function probeAgyTranscriptTokens(
     cacheReadTokens += entry.cacheReadTokens;
   }
 
-  const uniqueConvIds = new Set([...filesByConvId.keys(), ...dbFilesByConvId.keys()].filter((id) => !excludedSet?.has(id)));
+  const uniqueConvIds = new Set(
+    [...filesByConvId.keys(), ...discoveredDbs.map((d) => d.convId)].filter((id) => !excludedSet?.has(id)),
+  );
   return {
     daily,
     minutesByDay,
+    bySurface,
     totalTokens,
     freshTokens,
     cacheReadTokens,
     fileCount: uniqueConvIds.size,
     nextCache,
+    cacheDirty,
   };
 }
 

@@ -9,6 +9,9 @@ import {
   computeGeminiWeeklyCycle,
   computePoolDelta,
   defaultAgyStatePaths,
+  detectLocalAccountsBySurface,
+  inspectHostedRootAuth,
+  mergeSqliteWalBuffers,
   normalizeAgyUsagePayload,
   normalizeQuotaResponse,
   parseAgyCliLine,
@@ -21,10 +24,11 @@ import {
   probeAgyCliActivity,
   probeAgyTranscriptTokens,
   queryAgyCliUsage,
+  readAntigravityDbRowsViaPureJs,
   readGeminiTelemetryDelta,
   sumTokensOnDaySince,
 } from "./probe.mjs";
-import { applyForeignAccountFilter, buildIdempotencyKey, checkRemoteVersion, collectSample, compareSemver, getCalibratedNowIso, isAllowedLoopbackHost, loadAccountFilterLedger, overlayLiveHookTelemetry, parseArgs, parseServerTimeMs, readLocalVersion, resolveIngestEndpoint, runAutoUpdateCheck, runWithWatchdog, saveAccountFilterLedger, startUiServer, sumHookRecentMinutesOnDaySince } from "./agent.mjs";
+import { applyForeignAccountFilter, buildIdempotencyKey, checkRemoteVersion, collectSample, compareSemver, getCalibratedNowIso, isAllowedLoopbackHost, loadAccountFilterLedger, loadScanCache, overlayLiveHookTelemetry, parseArgs, parseServerTimeMs, readLocalVersion, resolveIngestEndpoint, runAutoUpdateCheck, runWithWatchdog, saveAccountFilterLedger, saveScanCache, startUiServer, sumHookRecentMinutesOnDaySince } from "./agent.mjs";
 import { assertSafeInstallDir, buildLaunchdPlist, buildSystemdService, buildWindowsVbs, configureAgyStatuslineHook, decodePairingCode, DEVICE_ID_RE, encodePairingCode, ensurePersistentDeviceId, isValidPairingCodeFormat, normalizePairingCode, pickSafeProxyEnv, resolveServerOrigin, restoreAgyStatuslineHook, runInstaller, runSelfUpgrade, syncRepoBeforeInstall } from "./install.mjs";
 import { isSafeUpstreamFile, recordStatuslinePayload } from "./statusline-hook.mjs";
 
@@ -1909,4 +1913,225 @@ test("v1.3.7 Antigravity 2.0 standalone app detection: recognizes stdin-auth lan
   new Function(scriptMatch[1]);
   assert.match(html, /app_standalone_no_csrf/);
   assert.match(html, /Antigravity 2\.0/);
+});
+
+test("agy-family aligned token scanner: fast steps query, WAL+pure-JS B-tree fallback, failure-safe cache, fork dedup, hosted auth, and per-surface isolation", async () => {
+  const sqliteMod = await import("node:sqlite").catch(() => null);
+  if (!sqliteMod?.DatabaseSync) return;
+
+  const encodeVarint = (n) => {
+    let v = BigInt(n);
+    const bytes = [];
+    do {
+      let b = Number(v & 0x7fn);
+      v >>= 7n;
+      if (v > 0n) b |= 0x80;
+      bytes.push(b);
+    } while (v > 0n);
+    return Buffer.from(bytes);
+  };
+  const fieldVarint = (num, val) => Buffer.concat([encodeVarint((num << 3) | 0), encodeVarint(val)]);
+  const fieldBytes = (num, buf) => Buffer.concat([encodeVarint((num << 3) | 2), encodeVarint(buf.length), buf]);
+  const encodeTs = (sec) => fieldVarint(1, sec);
+  const encodeStepMeta = ({ input = 0, output = 0, cacheRead = 0, tsSec, tsField = 8, padLen = 0 }) => {
+    const usage = Buffer.concat([
+      fieldVarint(1, 1532),
+      ...(input ? [fieldVarint(2, input)] : []),
+      ...(output ? [fieldVarint(3, output)] : []),
+      ...(cacheRead ? [fieldVarint(5, cacheRead)] : []),
+    ]);
+    return Buffer.concat([
+      fieldBytes(tsField, encodeTs(tsSec)),
+      fieldBytes(9, usage),
+      // Optional padding in field 30 to exercise SQLite overflow pages in pure-JS B-tree reader
+      ...(padLen > 0 ? [fieldBytes(30, Buffer.alloc(padLen, 0x41))] : []),
+    ]);
+  };
+
+  const tmpDir = await mkdtemp(join(os.tmpdir(), "agy-mon-v2-scan-"));
+  try {
+    const { mkdir } = await import("node:fs/promises");
+    const tsSec = Math.floor(Date.parse("2026-12-15T04:00:00Z") / 1000); // Beijing 2026-12-15 12:00
+    const now = new Date("2026-12-15T06:00:00Z");
+
+    // 1. Modern steps-only DB (no gen_metadata table!) with step_type=15/23, status=3/5/6/7, f[7] timestamp fallback, and active WAL + overflow page
+    const desktopConv = join(tmpDir, ".gemini", "antigravity", "conversations");
+    const cliConv = join(tmpDir, ".gemini", "antigravity-cli", "conversations");
+    const orcaSlotA = join(tmpDir, "orca", "agy-sessions", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    const orcaSlotB = join(tmpDir, "orca", "agy-sessions", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    const orcaSlotApiKey = join(tmpDir, "orca", "agy-sessions", "cccccccccccccccccccccccccccccccc");
+    const orcaSlotOtherAcct = join(tmpDir, "orca", "agy-sessions", "dddddddddddddddddddddddddddddddd");
+    await mkdir(desktopConv, { recursive: true });
+    await mkdir(cliConv, { recursive: true });
+    await mkdir(join(orcaSlotA, "conversations"), { recursive: true });
+    await mkdir(join(orcaSlotB, "conversations"), { recursive: true });
+    await mkdir(join(orcaSlotApiKey, "conversations"), { recursive: true });
+    await mkdir(join(orcaSlotOtherAcct, "conversations"), { recursive: true });
+
+    const step1 = encodeStepMeta({ input: 10_000, output: 2_000, cacheRead: 30_000, tsSec, tsField: 8 });
+    // status=5 (context-compacted) & tsField=7 fallback & large payload (>5KB) to force SQLite overflow pages
+    const step2Compacted = encodeStepMeta({ input: 5_000, output: 1_000, cacheRead: 20_000, tsSec: tsSec + 60, tsField: 7, padLen: 6000 });
+    // step_type=23 (compaction LLM call)
+    const step3CompactCall = encodeStepMeta({ input: 3_000, output: 500, cacheRead: 0, tsSec: tsSec + 120, tsField: 1 });
+    // Ignored tool step (step_type=4) & running step (status=1)
+    const stepIgnored = encodeStepMeta({ input: 99_000, output: 99_000, cacheRead: 0, tsSec: tsSec + 180, tsField: 8 });
+    const stepForkNew = encodeStepMeta({ input: 4_000, output: 1_000, cacheRead: 5_000, tsSec: tsSec + 240, tsField: 8 });
+
+    const deskDbPath = join(desktopConv, "desk-wal-session.db");
+    const walDb = new sqliteMod.DatabaseSync(deskDbPath);
+    walDb.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+    walDb.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);");
+    const ins = walDb.prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)");
+    ins.run(0, 15, 3, step1);
+    ins.run(1, 15, 5, step2Compacted);
+    ins.run(2, 23, 3, step3CompactCall);
+    ins.run(3, 4, 3, stepIgnored);
+    ins.run(4, 15, 1, stepIgnored);
+
+    // Keep walDb open (uncheckpointed WAL frames!) so pure-JS WAL merger + B-tree reader are truly exercised
+    const nativeDaily = await parseAntigravitySqliteDb(deskDbPath, { cutoffKey: "2026-11-10" });
+    // Expected: (10k+2k+30k) + (5k+1k+20k) + (3k+500) = 42_000 + 26_000 + 3_500 = 71_500
+    assert.equal(nativeDaily["2026-12-15"].totalTokens, 71_500);
+    assert.equal(nativeDaily["2026-12-15"].freshTokens, 21_500);
+    assert.equal(nativeDaily["2026-12-15"].cacheReadTokens, 50_000);
+
+    // Pure-JS WAL merger + B-tree reader (Node 20 zero-dep fallback) matches native node:sqlite identically
+    const pureRows = readAntigravityDbRowsViaPureJs(deskDbPath);
+    assert.ok(pureRows && pureRows.fastStepsOnly === true);
+    assert.equal(pureRows.stepRows.length, 3);
+    assert.equal(typeof mergeSqliteWalBuffers, "function");
+    walDb.close();
+
+    // 2. Orca fork dedup: Slot A has parent step1, Slot B is a fork with [step1, stepForkNew] -> step1 must NOT double-count!
+    const createStepsDb = (p, rows) => {
+      const d = new sqliteMod.DatabaseSync(p);
+      d.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);");
+      const stmt = d.prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (?, ?, ?, ?)");
+      for (const r of rows) stmt.run(...r);
+      d.close();
+    };
+    const orcaParentStep = encodeStepMeta({ input: 2_000, output: 500, cacheRead: 10_000, tsSec: tsSec + 300 });
+    createStepsDb(join(orcaSlotA, "conversations", "orca-parent.db"), [[0, 15, 3, orcaParentStep]]);
+    createStepsDb(join(orcaSlotB, "conversations", "orca-fork.db"), [[0, 15, 3, orcaParentStep], [1, 15, 3, stepForkNew]]);
+    // Migrating DB must be skipped
+    createStepsDb(join(orcaSlotA, "conversations", "orca-migrating.db"), [[0, 15, 3, stepIgnored]]);
+    await writeFile(join(orcaSlotA, "conversations", "orca-migrating.db.migrating"), "1", "utf8");
+    // Non-OAuth (API key) hosted slot must be excluded
+    await writeFile(join(orcaSlotApiKey, "settings.json"), JSON.stringify({ auth: { type: "gemini-api-key" } }), "utf8");
+    createStepsDb(join(orcaSlotApiKey, "conversations", "apikey-conv.db"), [[0, 15, 3, stepIgnored]]);
+    // Other-account OAuth hosted slot must be excluded when expectedAccount is set
+    await writeFile(join(orcaSlotOtherAcct, "antigravity-oauth-token"), JSON.stringify({ email: "other@example.com" }), "utf8");
+    createStepsDb(join(orcaSlotOtherAcct, "conversations", "other-acct.db"), [[0, 15, 3, stepIgnored]]);
+    assert.equal(inspectHostedRootAuth(join(orcaSlotApiKey, "conversations")).kind, "non-oauth");
+    assert.deepEqual(inspectHostedRootAuth(join(orcaSlotOtherAcct, "conversations")), {
+      kind: "oauth",
+      authType: "oauth",
+      email: "other@example.com",
+    });
+
+    // CLI DB (distinct surface)
+    createStepsDb(join(cliConv, "cli-session.db"), [[0, 15, 3, encodeStepMeta({ input: 8_000, output: 2_000, cacheRead: 0, tsSec: tsSec + 400 })]]);
+
+    const paths = {
+      conversationDirs: [desktopConv, cliConv],
+      brainDirs: [],
+      orcaSessionRoots: [join(tmpDir, "orca", "agy-sessions")],
+      t3SessionRoots: [],
+      metaFiles: [],
+    };
+    const scan1 = await probeAgyTranscriptTokens(paths, new Map(), now, { expectedAccount: "family@example.com" });
+    // desktopApp=71_500, cli=10_000, orca=(12_500 parent + 10_000 fork-only = 22_500; migrating/apikey/otherAcct excluded) -> total=104_000
+    assert.equal(scan1.totalTokens, 104_000);
+    assert.equal(scan1.bySurface.desktopApp.daily["2026-12-15"].totalTokens, 71_500);
+    assert.equal(scan1.bySurface.cli.daily["2026-12-15"].totalTokens, 10_000);
+    assert.equal(scan1.bySurface.orca.daily["2026-12-15"].totalTokens, 22_500);
+
+    // 3. Persistent scan-cache.json roundtrip & warm hit with cacheDirty === false
+    const cacheFile = join(tmpDir, "scan-cache.json");
+    assert.equal(saveScanCache(cacheFile, scan1.nextCache), true);
+    const reloadedCache = loadScanCache(cacheFile);
+    const scan2 = await probeAgyTranscriptTokens(paths, reloadedCache, now, { expectedAccount: "family@example.com" });
+    assert.equal(scan2.totalTokens, 104_000);
+    assert.equal(scan2.cacheDirty, false);
+
+    // 4. Failed DB read must NEVER poison cache with `{}`
+    const corruptPath = join(cliConv, "transient-bad.db");
+    await writeFile(corruptPath, Buffer.from("not-a-valid-sqlite-file-yet"), "utf8");
+    const scanBad = await probeAgyTranscriptTokens(paths, scan2.nextCache, now, { expectedAccount: "family@example.com" });
+    assert.equal(scanBad.nextCache.has(`db:${corruptPath}`), false);
+    assert.equal(scanBad.totalTokens, 104_000);
+    // Once the file becomes a valid DB on next tick, it is picked up immediately
+    await rm(corruptPath, { force: true });
+    createStepsDb(corruptPath, [[0, 15, 3, encodeStepMeta({ input: 1_500, output: 500, cacheRead: 0, tsSec: tsSec + 500 })]]);
+    const scanRecovered = await probeAgyTranscriptTokens(paths, scanBad.nextCache, now, { expectedAccount: "family@example.com" });
+    assert.equal(scanRecovered.totalTokens, 106_000);
+
+    // 5. Local read-only account detection across Desktop App (`app_storage.json`), IDE (`state.vscdb`), and CLI (`antigravity-oauth-token`)
+    const fakeHome = join(tmpDir, "fake-home");
+    const appDir = process.platform === "darwin"
+      ? join(fakeHome, "Library", "Application Support", "Antigravity")
+      : process.platform === "win32"
+        ? join(fakeHome, "AppData", "Roaming", "Antigravity")
+        : join(fakeHome, ".config", "Antigravity");
+    const ideGlobalDir = process.platform === "darwin"
+      ? join(fakeHome, "Library", "Application Support", "Antigravity IDE", "User", "globalStorage")
+      : process.platform === "win32"
+        ? join(fakeHome, "AppData", "Roaming", "Antigravity IDE", "User", "globalStorage")
+        : join(fakeHome, ".config", "Antigravity IDE", "User", "globalStorage");
+    const cliHomeDir = join(fakeHome, ".gemini", "antigravity-cli");
+    await mkdir(appDir, { recursive: true });
+    await mkdir(ideGlobalDir, { recursive: true });
+    await mkdir(cliHomeDir, { recursive: true });
+    await writeFile(join(appDir, "app_storage.json"), JSON.stringify({ "agy.onboarding.lastLoginUsername": "Family@Example.com" }), "utf8");
+    const stateDb = new sqliteMod.DatabaseSync(join(ideGlobalDir, "state.vscdb"));
+    stateDb.exec("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);");
+    stateDb.prepare("INSERT INTO ItemTable (key, value) VALUES (?, ?)").run(
+      "google.google-antigravity",
+      JSON.stringify({ "antigravity-storage": JSON.stringify({ "agy.auth.email": "personal-ide@example.com" }) }),
+    );
+    stateDb.close();
+    const b64Tok = `go-keyring-base64:${Buffer.from(JSON.stringify({ id_token_email: "personal-cli@example.com" })).toString("base64")}`;
+    await writeFile(join(cliHomeDir, "antigravity-oauth-token"), b64Tok, "utf8");
+
+    const localAccs = await detectLocalAccountsBySurface({ homeDir: fakeHome, env: {}, expectedAccount: "family@example.com" });
+    assert.equal(localAccs.desktopApp, "family@example.com");
+    assert.equal(localAccs.ide, "personal-ide@example.com");
+    assert.equal(localAccs.cli, "personal-cli@example.com");
+    assert.equal(localAccs.primary, "family@example.com");
+
+    // 6. Per-surface foreign account isolation: CLI logged into personal account must NOT wipe Desktop App / Orca family usage!
+    const surfFilter1 = applyForeignAccountFilter(null, {
+      expectedAccount: "family@example.com",
+      activeEmail: "family@example.com",
+      activeEmailBySurface: {
+        desktopApp: "family@example.com",
+        cli: "personal-cli@example.com",
+        orca: "family@example.com",
+      },
+      rawDaily: scanRecovered.daily,
+      rawMinutesByDay: scanRecovered.minutesByDay,
+      rawBySurface: scanRecovered.bySurface,
+      now,
+    });
+    assert.equal(surfFilter1.isForeign, false);
+    // Keeps desktopApp (71_500) + orca (22_500) = 94_000, excludes cli (12_000)
+    assert.equal(surfFilter1.daily["2026-12-15"].totalTokens, 94_000);
+
+    // 7. defaultAgyStatePaths covers T3 Code, GEMINI_HOME, ORCA_USER_DATA_PATH, and Windows cross-volume Orca slots
+    const winPaths = defaultAgyStatePaths("C:\\Users\\alice", {
+      platform: "win32",
+      env: {
+        USERPROFILE: "C:\\Users\\alice",
+        APPDATA: "D:\\AppData\\Roaming",
+        GEMINI_HOME: "E:\\gemini-home",
+        T3CODE_HOME: "E:\\t3-home",
+      },
+    });
+    assert.ok(winPaths.orcaSessionRoots.some((p) => p.includes("sessions")));
+    assert.ok(winPaths.conversationDirs.some((p) => p.includes("antigravity-chat")));
+    assert.ok(winPaths.conversationDirs.some((p) => p.includes("gemini-home")));
+    assert.ok(winPaths.t3SessionRoots.some((p) => p.includes("t3-home")));
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });

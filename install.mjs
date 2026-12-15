@@ -302,6 +302,10 @@ async function detectLocalAccount(probeModulePath, installDir) {
       const res = await probe.queryAntigravityQuota(proc);
       if (res?.status === "connected" && res.accountEmail) return res.accountEmail;
     }
+    if (typeof probe.detectLocalAccountsBySurface === "function") {
+      const localAccounts = await probe.detectLocalAccountsBySurface();
+      if (localAccounts?.primary) return localAccounts.primary;
+    }
   } catch {
     // Non-fatal: enrollment still works with device hostname fallback
   }

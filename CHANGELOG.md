@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.8] - 2026-12-16
+
+### Fixed
+- **全面重构本地 Token 采集引擎，彻底解决部分成员用量不增长问题**：
+  - **极速 `steps` 主查询 + 零依赖全平台 SQLite 兜底**：优先单条 SQL 读取 `steps`（`step_type IN (15, 23) AND status IN (3, 5, 6, 7)`，完整涵盖主对话轮次、上下文压缩调用与 compacted 历史状态，不再依赖 `gen_metadata` 表，`timeout` 提升至 `1500ms`），并静默 Node 22 `node:sqlite` `ExperimentalWarning`；内置纯 JS 只读 WAL 帧合并器与 SQLite3 B-tree 表页解析器，Node 22+ 遇 WAL 锁自动合并快照重试，Node 20 依次回退单 SQL `sqlite3` → `python3` → 纯 JS B-tree，确保 macOS / Windows / Linux 全平台可读。
+  - **修复失败缓存污染与 WAL 缓存漏检**：读取 `.db` 失败时不再将 `{}` 写入缓存（保留旧缓存并下轮自动重试）；缓存键拆分为 `mtimeMs` / `size` / `walMtimeMs` / `walSize` 四元组（归一化 0 字节空 `-wal` 防伪失效），并新增持久化磁盘扫描缓存 `scan-cache.json`，大幅降低冷热扫描耗时、消除 25s 看门狗超时死循环。
+  - **全端只读账号识别 + 按通道（Per-Surface）异账号隔离**：新增 `detectLocalAccountsBySurface`（只读 `app_storage.json`、`state.vscdb`、`antigravity-oauth-token` / `jetski-standalone-oauth-token`，零弹窗不存凭据），按 `desktopApp` / `ide` / `cli` / `orca` / `t3code` / `acp` 独立归属过滤，彻底避免单端登录个人号误杀其他端家庭组用量；同步接入 `install.mjs` 自动账号识别。
+  - **补齐跨平台会话路径、Fork 去重与字段解析**：扩展覆盖 Windows 跨盘 Orca slots、旧版 Orca ACP 目录、T3 Code 托管目录及 `ORCA_USER_DATA_PATH` / `XDG_CONFIG_HOME` / `GEMINI_HOME` / `T3CODE_HOME`；按物理 `dev:ino` 去重、跳过 `.db.migrating`、用 step metadata SHA-256 短指纹跨 `.db` 去重托管 fork 步骤，并跳过托管 `non-oauth` API Key 与明确的异账号目录；补齐 Protobuf `f[7]` 时间戳兜底与 `transcript.jsonl` 的 `cache_creation_tokens` / `cache_write_tokens` 统计。
+
 ## [1.3.7] - 2026-12-14
 
 ### Fixed

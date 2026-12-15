@@ -9,6 +9,7 @@ import {
   computeGeminiWeeklyCycle,
   computePoolDelta,
   defaultAgyStatePaths,
+  detectLocalAccountsBySurface,
   discoverAgyCliProcesses,
   discoverAntigravityProcesses,
   discoverAntigravityStandaloneProcesses,
@@ -208,6 +209,40 @@ export function loadHookTelemetry(telemetryPath) {
   }
 }
 
+export function loadScanCache(cachePath) {
+  const map = new Map();
+  if (!cachePath) return map;
+  try {
+    const parsed = JSON.parse(readFileSync(cachePath, "utf8"));
+    const entries = parsed && typeof parsed === "object" && parsed.entries && typeof parsed.entries === "object"
+      ? parsed.entries
+      : null;
+    if (!entries) return map;
+    for (const [k, v] of Object.entries(entries)) {
+      if (v && typeof v === "object") map.set(k, v);
+    }
+  } catch {
+    // Missing or corrupt cache starts fresh cleanly
+  }
+  return map;
+}
+
+export function saveScanCache(cachePath, cacheMap) {
+  if (!cachePath || !(cacheMap instanceof Map)) return false;
+  const dir = dirname(cachePath);
+  const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const entries = Object.fromEntries(cacheMap.entries());
+    writeFileSync(tmpPath, JSON.stringify({ v: 2, entries }), { encoding: "utf8", mode: 0o600 });
+    renameSync(tmpPath, cachePath);
+    return true;
+  } catch {
+    try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    return false;
+  }
+}
+
 export function loadAccountFilterLedger(ledgerPath) {
   try {
     const parsed = JSON.parse(readFileSync(ledgerPath, "utf8"));
@@ -219,6 +254,7 @@ export function loadAccountFilterLedger(ledgerPath) {
         excludedDaily: parsed.excludedDaily && typeof parsed.excludedDaily === "object" ? parsed.excludedDaily : {},
         prevRawMinutes: parsed.prevRawMinutes && typeof parsed.prevRawMinutes === "object" ? parsed.prevRawMinutes : {},
         excludedMinutes: parsed.excludedMinutes && typeof parsed.excludedMinutes === "object" ? parsed.excludedMinutes : {},
+        surfaces: parsed.surfaces && typeof parsed.surfaces === "object" ? parsed.surfaces : {},
         updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
       };
     }
@@ -232,6 +268,7 @@ export function loadAccountFilterLedger(ledgerPath) {
     excludedDaily: {},
     prevRawMinutes: {},
     excludedMinutes: {},
+    surfaces: {},
     updatedAt: null,
   };
 }
@@ -251,81 +288,56 @@ export function saveAccountFilterLedger(ledgerPath, ledger) {
   }
 }
 
-// Tracks disk-wide transcript/.db token deltas observed while a non-family account is active,
-// and permanently subtracts those foreign deltas after the user switches back to the family account.
-export function applyForeignAccountFilter(
-  inputLedger,
-  { expectedAccount = "", activeEmail = null, rawDaily = {}, rawMinutesByDay = {}, now = new Date() } = {},
-) {
-  const normExpected = typeof expectedAccount === "string" ? expectedAccount.trim().toLowerCase() : "";
+function runSingleSurfaceFilter(inputSlot, { normExpected, activeEmail, rawDaily, rawMinutesByDay, dayCutoff, minCutoff }) {
   const normActive = typeof activeEmail === "string" && activeEmail.includes("@") ? activeEmail.trim().toLowerCase() : null;
-  if (!normExpected) {
-    return {
-      isForeign: false,
-      daily: rawDaily,
-      minutesByDay: rawMinutesByDay,
-      freshTokens: Object.values(rawDaily).reduce((s, d) => s + Number(d?.freshTokens ?? 0), 0),
-      cacheReadTokens: Object.values(rawDaily).reduce((s, d) => s + Number(d?.cacheReadTokens ?? 0), 0),
-      ledger: inputLedger,
-      dirty: false,
-    };
-  }
-
-  const dayCutoff = BEIJING_DATE_FMT.format(new Date(now.getTime() - 35 * 86_400_000));
-  const minCutoff = BEIJING_DATE_FMT.format(new Date(now.getTime() - 10 * 86_400_000));
-  const sameAccount = inputLedger?.expectedAccount === normExpected;
-  const ledger = sameAccount
+  const slot = inputSlot && typeof inputSlot === "object"
     ? {
-        expectedAccount: normExpected,
-        initialized: Boolean(inputLedger.initialized),
-        prevRawDaily: { ...inputLedger.prevRawDaily },
-        excludedDaily: { ...inputLedger.excludedDaily },
+        initialized: Boolean(inputSlot.initialized),
+        prevRawDaily: { ...(inputSlot.prevRawDaily || {}) },
+        excludedDaily: { ...(inputSlot.excludedDaily || {}) },
         prevRawMinutes: Object.fromEntries(
-          Object.entries(inputLedger.prevRawMinutes || {})
+          Object.entries(inputSlot.prevRawMinutes || {})
             .filter(([k, v]) => k >= minCutoff && v && typeof v === "object")
             .map(([k, v]) => [k, { ...v }]),
         ),
         excludedMinutes: Object.fromEntries(
-          Object.entries(inputLedger.excludedMinutes || {})
+          Object.entries(inputSlot.excludedMinutes || {})
             .filter(([k, v]) => k >= minCutoff && v && typeof v === "object")
             .map(([k, v]) => [k, { ...v }]),
         ),
-        updatedAt: inputLedger.updatedAt || null,
       }
     : {
-        expectedAccount: normExpected,
         initialized: false,
         prevRawDaily: {},
         excludedDaily: {},
         prevRawMinutes: {},
         excludedMinutes: {},
-        updatedAt: null,
       };
 
-  for (const key of Object.keys(ledger.prevRawDaily)) {
-    if (key < dayCutoff) delete ledger.prevRawDaily[key];
+  for (const key of Object.keys(slot.prevRawDaily)) {
+    if (key < dayCutoff) delete slot.prevRawDaily[key];
   }
-  for (const key of Object.keys(ledger.excludedDaily)) {
-    if (key < dayCutoff) delete ledger.excludedDaily[key];
+  for (const key of Object.keys(slot.excludedDaily)) {
+    if (key < dayCutoff) delete slot.excludedDaily[key];
   }
 
   const isForeign = Boolean(normActive && normActive !== normExpected);
-  let dirty = !sameAccount || !ledger.initialized;
+  let dirty = !slot.initialized;
 
-  if (isForeign && ledger.initialized) {
+  if (isForeign && slot.initialized) {
     for (const [dayKey, entry] of Object.entries(rawDaily || {})) {
       if (dayKey < dayCutoff) continue;
       const curr = Math.max(0, Math.round(Number(entry?.totalTokens ?? 0)));
-      const prev = Math.max(0, Math.round(Number(ledger.prevRawDaily[dayKey] ?? 0)));
+      const prev = Math.max(0, Math.round(Number(slot.prevRawDaily[dayKey] ?? 0)));
       if (curr > prev) {
-        ledger.excludedDaily[dayKey] = Math.max(0, Math.round(Number(ledger.excludedDaily[dayKey] ?? 0))) + (curr - prev);
+        slot.excludedDaily[dayKey] = Math.max(0, Math.round(Number(slot.excludedDaily[dayKey] ?? 0))) + (curr - prev);
         dirty = true;
       }
     }
     for (const [dayKey, dayMins] of Object.entries(rawMinutesByDay || {})) {
       if (dayKey < minCutoff || !dayMins || typeof dayMins !== "object") continue;
-      const prevDayMins = ledger.prevRawMinutes[dayKey] || {};
-      const exclDayMins = ledger.excludedMinutes[dayKey] || (ledger.excludedMinutes[dayKey] = {});
+      const prevDayMins = slot.prevRawMinutes[dayKey] || {};
+      const exclDayMins = slot.excludedMinutes[dayKey] || (slot.excludedMinutes[dayKey] = {});
       for (const [minKey, rawVal] of Object.entries(dayMins)) {
         const curr = Math.max(0, Math.round(Number(rawVal ?? 0)));
         const prev = Math.max(0, Math.round(Number(prevDayMins[minKey] ?? 0)));
@@ -337,15 +349,14 @@ export function applyForeignAccountFilter(
     }
   }
 
-  // Advance raw baselines to current disk snapshot
   const nextPrevRawDaily = {};
   for (const [dayKey, entry] of Object.entries(rawDaily || {})) {
     if (dayKey < dayCutoff) continue;
     const curr = Math.max(0, Math.round(Number(entry?.totalTokens ?? 0)));
-    if (curr !== Number(ledger.prevRawDaily[dayKey] ?? 0)) dirty = true;
+    if (curr !== Number(slot.prevRawDaily[dayKey] ?? 0)) dirty = true;
     nextPrevRawDaily[dayKey] = curr;
   }
-  ledger.prevRawDaily = nextPrevRawDaily;
+  slot.prevRawDaily = nextPrevRawDaily;
 
   const nextPrevRawMinutes = {};
   for (const [dayKey, dayMins] of Object.entries(rawMinutesByDay || {})) {
@@ -354,24 +365,15 @@ export function applyForeignAccountFilter(
     for (const [minKey, rawVal] of Object.entries(dayMins)) {
       const curr = Math.max(0, Math.round(Number(rawVal ?? 0)));
       if (curr > 0) copied[minKey] = curr;
-      if (curr !== Number(ledger.prevRawMinutes[dayKey]?.[minKey] ?? 0)) dirty = true;
+      if (curr !== Number(slot.prevRawMinutes[dayKey]?.[minKey] ?? 0)) dirty = true;
     }
     if (Object.keys(copied).length > 0) nextPrevRawMinutes[dayKey] = copied;
   }
-  ledger.prevRawMinutes = nextPrevRawMinutes;
-  ledger.initialized = true;
-  if (dirty) ledger.updatedAt = now.toISOString();
+  slot.prevRawMinutes = nextPrevRawMinutes;
+  slot.initialized = true;
 
   if (isForeign) {
-    return {
-      isForeign: true,
-      daily: {},
-      minutesByDay: {},
-      freshTokens: 0,
-      cacheReadTokens: 0,
-      ledger,
-      dirty,
-    };
+    return { isForeign: true, daily: {}, minutesByDay: {}, freshTokens: 0, cacheReadTokens: 0, slot, dirty };
   }
 
   const filteredDaily = {};
@@ -380,7 +382,7 @@ export function applyForeignAccountFilter(
   for (const [dayKey, entry] of Object.entries(rawDaily || {})) {
     if (dayKey < dayCutoff) continue;
     const rawTotal = Math.max(0, Math.round(Number(entry?.totalTokens ?? 0)));
-    const excl = Math.max(0, Math.round(Number(ledger.excludedDaily[dayKey] ?? 0)));
+    const excl = Math.max(0, Math.round(Number(slot.excludedDaily[dayKey] ?? 0)));
     const kept = Math.max(0, rawTotal - excl);
     if (kept <= 0) continue;
     const ratio = rawTotal > 0 ? kept / rawTotal : 0;
@@ -398,7 +400,7 @@ export function applyForeignAccountFilter(
   const filteredMinutesByDay = {};
   for (const [dayKey, dayMins] of Object.entries(rawMinutesByDay || {})) {
     if (dayKey < minCutoff || !dayMins || typeof dayMins !== "object") continue;
-    const exclDayMins = ledger.excludedMinutes[dayKey] || {};
+    const exclDayMins = slot.excludedMinutes[dayKey] || {};
     const outMins = {};
     for (const [minKey, rawVal] of Object.entries(dayMins)) {
       const kept = Math.max(0, Math.round(Number(rawVal ?? 0)) - Math.max(0, Math.round(Number(exclDayMins[minKey] ?? 0))));
@@ -407,12 +409,160 @@ export function applyForeignAccountFilter(
     if (Object.keys(outMins).length > 0) filteredMinutesByDay[dayKey] = outMins;
   }
 
+  return { isForeign: false, daily: filteredDaily, minutesByDay: filteredMinutesByDay, freshTokens, cacheReadTokens, slot, dirty };
+}
+
+// Tracks per-surface (or disk-wide) transcript/.db token deltas observed while a non-family account is active,
+// and permanently subtracts those foreign deltas after the user switches back to the family account.
+// Per-surface mode prevents a personal account on one client (e.g. IDE) from zeroing out family usage on another (e.g. CLI/Desktop App/Orca).
+export function applyForeignAccountFilter(
+  inputLedger,
+  {
+    expectedAccount = "",
+    activeEmail = null,
+    activeEmailBySurface = null,
+    rawDaily = {},
+    rawMinutesByDay = {},
+    rawBySurface = null,
+    now = new Date(),
+  } = {},
+) {
+  const normExpected = typeof expectedAccount === "string" ? expectedAccount.trim().toLowerCase() : "";
+  if (!normExpected) {
+    return {
+      isForeign: false,
+      daily: rawDaily,
+      minutesByDay: rawMinutesByDay,
+      freshTokens: Object.values(rawDaily).reduce((s, d) => s + Number(d?.freshTokens ?? 0), 0),
+      cacheReadTokens: Object.values(rawDaily).reduce((s, d) => s + Number(d?.cacheReadTokens ?? 0), 0),
+      ledger: inputLedger,
+      dirty: false,
+    };
+  }
+
+  const dayCutoff = BEIJING_DATE_FMT.format(new Date(now.getTime() - 35 * 86_400_000));
+  const minCutoff = BEIJING_DATE_FMT.format(new Date(now.getTime() - 10 * 86_400_000));
+  const sameAccount = inputLedger?.expectedAccount === normExpected;
+
+  const surfaceNames = rawBySurface && typeof rawBySurface === "object"
+    ? Object.keys(rawBySurface).filter((k) => rawBySurface[k] && typeof rawBySurface[k] === "object")
+    : [];
+
+  if (surfaceNames.length > 0 && activeEmailBySurface && typeof activeEmailBySurface === "object") {
+    const prevSurfaces = sameAccount && inputLedger?.surfaces && typeof inputLedger.surfaces === "object"
+      ? inputLedger.surfaces
+      : {};
+    const allSurfaceKeys = new Set([...Object.keys(prevSurfaces), ...surfaceNames]);
+    const nextSurfaces = {};
+    const combinedDaily = {};
+    const combinedMinutes = {};
+    const combinedPrevRaw = {};
+    const combinedExcl = {};
+    let totalFresh = 0;
+    let totalCache = 0;
+    let anyDirty = !sameAccount || !inputLedger?.initialized;
+    let anyNonForeignActiveSurface = false;
+    let anyForeignSurface = false;
+
+    for (const surface of allSurfaceKeys) {
+      const surfData = rawBySurface[surface] || { daily: {}, minutesByDay: {} };
+      const surfActive = activeEmailBySurface[surface] ?? activeEmail ?? null;
+      const existingSlot = prevSurfaces[surface]
+        || (sameAccount && allSurfaceKeys.size === 1 && inputLedger?.initialized
+          ? {
+              initialized: inputLedger.initialized,
+              prevRawDaily: inputLedger.prevRawDaily,
+              excludedDaily: inputLedger.excludedDaily,
+              prevRawMinutes: inputLedger.prevRawMinutes,
+              excludedMinutes: inputLedger.excludedMinutes,
+            }
+          : null);
+      const res = runSingleSurfaceFilter(existingSlot, {
+        normExpected,
+        activeEmail: surfActive,
+        rawDaily: surfData.daily || {},
+        rawMinutesByDay: surfData.minutesByDay || {},
+        dayCutoff,
+        minCutoff,
+      });
+      nextSurfaces[surface] = res.slot;
+      if (res.dirty) anyDirty = true;
+      if (res.isForeign) {
+        anyForeignSurface = true;
+      } else {
+        anyNonForeignActiveSurface = true;
+        totalFresh += res.freshTokens;
+        totalCache += res.cacheReadTokens;
+        for (const [dayKey, entry] of Object.entries(res.daily)) {
+          const dst = combinedDaily[dayKey] || { totalTokens: 0, freshTokens: 0, cacheReadTokens: 0 };
+          dst.totalTokens += entry.totalTokens;
+          dst.freshTokens += entry.freshTokens;
+          dst.cacheReadTokens += entry.cacheReadTokens;
+          combinedDaily[dayKey] = dst;
+        }
+        for (const [dayKey, dayMins] of Object.entries(res.minutesByDay)) {
+          const dst = combinedMinutes[dayKey] || (combinedMinutes[dayKey] = {});
+          for (const [minKey, tok] of Object.entries(dayMins)) {
+            dst[minKey] = (dst[minKey] || 0) + tok;
+          }
+        }
+      }
+      for (const [d, v] of Object.entries(res.slot.prevRawDaily || {})) {
+        combinedPrevRaw[d] = (combinedPrevRaw[d] || 0) + v;
+      }
+      for (const [d, v] of Object.entries(res.slot.excludedDaily || {})) {
+        combinedExcl[d] = (combinedExcl[d] || 0) + v;
+      }
+    }
+
+    const ledger = {
+      expectedAccount: normExpected,
+      initialized: true,
+      prevRawDaily: combinedPrevRaw,
+      excludedDaily: combinedExcl,
+      prevRawMinutes: {},
+      excludedMinutes: {},
+      surfaces: nextSurfaces,
+      updatedAt: anyDirty ? now.toISOString() : (sameAccount ? (inputLedger.updatedAt || null) : null),
+    };
+    const allForeign = anyForeignSurface && !anyNonForeignActiveSurface;
+    return {
+      isForeign: allForeign,
+      daily: combinedDaily,
+      minutesByDay: combinedMinutes,
+      freshTokens: totalFresh,
+      cacheReadTokens: totalCache,
+      ledger,
+      dirty: anyDirty,
+    };
+  }
+
+  // Legacy single-layer mode (used when caller passes aggregate rawDaily without per-surface breakdown)
+  const single = runSingleSurfaceFilter(sameAccount ? inputLedger : null, {
+    normExpected,
+    activeEmail,
+    rawDaily,
+    rawMinutesByDay,
+    dayCutoff,
+    minCutoff,
+  });
+  const dirty = !sameAccount || single.dirty;
+  const ledger = {
+    expectedAccount: normExpected,
+    initialized: true,
+    prevRawDaily: single.slot.prevRawDaily,
+    excludedDaily: single.slot.excludedDaily,
+    prevRawMinutes: single.slot.prevRawMinutes,
+    excludedMinutes: single.slot.excludedMinutes,
+    surfaces: sameAccount && inputLedger?.surfaces ? inputLedger.surfaces : {},
+    updatedAt: dirty ? now.toISOString() : (sameAccount ? (inputLedger.updatedAt || null) : null),
+  };
   return {
-    isForeign: false,
-    daily: filteredDaily,
-    minutesByDay: filteredMinutesByDay,
-    freshTokens,
-    cacheReadTokens,
+    isForeign: single.isForeign,
+    daily: single.daily,
+    minutesByDay: single.minutesByDay,
+    freshTokens: single.freshTokens,
+    cacheReadTokens: single.cacheReadTokens,
     ledger,
     dirty,
   };
@@ -649,6 +799,15 @@ export async function collectSample(state, opts) {
   const configDir = dirname(opts.configPath || defaultAgentConfigPath());
   const telemetryPath = state.telemetryPath || join(configDir, "agy-telemetry.json");
   const filterLedgerPath = opts.filterLedgerPath || join(configDir, "account-filter.json");
+  const scanCachePath = opts.scanCachePath !== undefined
+    ? opts.scanCachePath
+    : (opts.demo || opts.agyPaths ? "" : join(configDir, "scan-cache.json"));
+  if (!opts.demo && scanCachePath && !state.scanCacheLoaded) {
+    state.scanCacheLoaded = true;
+    if (!(state.transcriptCache instanceof Map) || state.transcriptCache.size === 0) {
+      state.transcriptCache = loadScanCache(scanCachePath);
+    }
+  }
   const hookState = opts.demo ? { daily: {}, foreignSessions: {}, lastEmail: null, lastObservedEmail: null, lastObservedAt: null } : loadHookTelemetry(telemetryPath);
   const hookObservedEmail = typeof hookState.lastObservedEmail === "string" && hookState.lastObservedEmail.includes("@")
     ? hookState.lastObservedEmail.trim().toLowerCase()
@@ -668,13 +827,23 @@ export async function collectSample(state, opts) {
 
   const foreignSessionIds = new Set(Object.keys(hookState.foreignSessions || {}));
   const agyPaths = opts.agyPaths || defaultAgyStatePaths();
-  const [agyProcs, agyActivity, agyQuotaResult, transcriptTokens] = await Promise.all([
+  const resolveLocalAccounts = () => {
+    if (opts.demo) return Promise.resolve({ desktopApp: null, ide: null, cli: null, primary: null });
+    if (opts.localAccounts && typeof opts.localAccounts === "object") return Promise.resolve(opts.localAccounts);
+    if (opts.agyPaths) return Promise.resolve({ desktopApp: null, ide: null, cli: null, primary: null });
+    return detectLocalAccountsBySurface({ expectedAccount: opts.account || "" }).catch(() => ({ desktopApp: null, ide: null, cli: null, primary: null }));
+  };
+  const [agyProcs, agyActivity, agyQuotaResult, transcriptTokens, localAccounts] = await Promise.all([
     opts.demo ? Promise.resolve([{ pid: 17427, command: "agy" }]) : discoverAgyCliProcesses(),
     probeAgyCliActivity(agyPaths, state.agyFileSizes, calibratedNow),
     shouldRefreshAgyQuota ? queryAgyCliUsage(opts.agyBinaries) : Promise.resolve(state.agyQuota),
     opts.demo
-      ? Promise.resolve({ daily: {}, minutesByDay: {}, totalTokens: 0, freshTokens: 0, cacheReadTokens: 0, fileCount: 0, nextCache: state.transcriptCache || new Map() })
-      : probeAgyTranscriptTokens(agyPaths, state.transcriptCache, calibratedNow, { excludedSessionIds: foreignSessionIds }),
+      ? Promise.resolve({ daily: {}, minutesByDay: {}, bySurface: {}, totalTokens: 0, freshTokens: 0, cacheReadTokens: 0, fileCount: 0, nextCache: state.transcriptCache || new Map(), cacheDirty: false })
+      : probeAgyTranscriptTokens(agyPaths, state.transcriptCache, calibratedNow, {
+          excludedSessionIds: foreignSessionIds,
+          expectedAccount: opts.account || "",
+        }),
+    resolveLocalAccounts(),
   ]);
   if (shouldRefreshAgyQuota) {
     state.lastAgyQuotaMono = performance.now();
@@ -683,6 +852,9 @@ export async function collectSample(state, opts) {
 
   state.agyFileSizes = agyActivity.nextSizes;
   state.transcriptCache = transcriptTokens.nextCache;
+  if (!opts.demo && scanCachePath && transcriptTokens.cacheDirty) {
+    saveScanCache(scanCachePath, transcriptTokens.nextCache);
+  }
   state.stats.agyTurns += agyActivity.turnsDelta;
   state.stats.agyBytes += agyActivity.bytesDelta;
 
@@ -697,12 +869,42 @@ export async function collectSample(state, opts) {
 
   const hookDailyRaw = hookState.daily && typeof hookState.daily === "object" ? hookState.daily : {};
   const hookEmail = typeof hookState.lastEmail === "string" && hookState.lastEmail.includes("@") ? hookState.lastEmail.trim().toLowerCase() : null;
-  const cliActiveEmail = agyQuota.accountEmail || (hookObservedRecent ? hookObservedEmail : null) || hookEmail || null;
-  const detectedActiveEmail = antigravity.accountEmail
-    || (foreignIdeEmail && agyProcs.length === 0 ? foreignIdeEmail : null)
-    || cliActiveEmail
-    || foreignIdeEmail
-    || null;
+  const cliActiveEmail = agyQuota.accountEmail || (hookObservedRecent ? hookObservedEmail : null) || localAccounts?.cli || hookEmail || null;
+  const desktopAppActiveEmail = localAccounts?.desktopApp || antigravity.accountEmail || null;
+  const ideActiveEmail = antigravity.accountEmail || localAccounts?.ide || foreignIdeEmail || null;
+
+  // Backfill Antigravity 2.0 Desktop App / IDE accountEmail when standalone mode lacks --csrf_token RPC
+  if (!opts.demo && !antigravity.accountEmail) {
+    const guiEmail = desktopAppActiveEmail || ideActiveEmail;
+    if (guiEmail && (!opts.account || guiEmail === opts.account)) {
+      antigravity = { ...antigravity, accountEmail: guiEmail };
+    }
+  }
+
+  // If ANY active native surface is signed into the bound family account, hosted surfaces without explicit
+  // per-slot OAuth mismatch stay attributed to the family account rather than being zeroed by another surface's personal login.
+  const nativeEmails = [desktopAppActiveEmail, ideActiveEmail, cliActiveEmail].filter(Boolean);
+  const anyNativeMatchesFamily = Boolean(opts.account && nativeEmails.includes(opts.account));
+  const hostedFallbackEmail = anyNativeMatchesFamily
+    ? opts.account
+    : (cliActiveEmail || desktopAppActiveEmail || ideActiveEmail || null);
+  const detectedActiveEmail = anyNativeMatchesFamily
+    ? opts.account
+    : (antigravity.accountEmail
+      || desktopAppActiveEmail
+      || (foreignIdeEmail && agyProcs.length === 0 && !cliActiveEmail ? foreignIdeEmail : null)
+      || cliActiveEmail
+      || ideActiveEmail
+      || foreignIdeEmail
+      || null);
+  const activeEmailBySurface = {
+    desktopApp: desktopAppActiveEmail || detectedActiveEmail,
+    ide: ideActiveEmail || detectedActiveEmail,
+    cli: cliActiveEmail || detectedActiveEmail,
+    orca: hostedFallbackEmail,
+    t3code: hostedFallbackEmail,
+    acp: hostedFallbackEmail,
+  };
   const skipCliForForeignAccount = Boolean(opts.account && cliActiveEmail && cliActiveEmail !== opts.account);
 
   const currentLedger = state.accountFilterLedger || (opts.demo ? null : loadAccountFilterLedger(filterLedgerPath));
@@ -719,8 +921,10 @@ export async function collectSample(state, opts) {
     : applyForeignAccountFilter(currentLedger, {
         expectedAccount: opts.account || "",
         activeEmail: detectedActiveEmail,
+        activeEmailBySurface,
         rawDaily: transcriptTokens.daily || {},
         rawMinutesByDay: transcriptTokens.minutesByDay || {},
+        rawBySurface: transcriptTokens.bySurface || null,
         now: calibratedNow,
       });
   if (!opts.demo && filterResult.ledger) {
@@ -1187,13 +1391,25 @@ async function runDoctor(opts) {
     }
   }));
 
-  const [agProcs, standaloneProcs, agyProcs, agyActivity, agyQuota] = await Promise.all([
+  const [agProcs, standaloneProcs, agyProcs, agyActivity, agyQuota, localAccounts, tokenProbe] = await Promise.all([
     discoverAntigravityProcesses(),
     discoverAntigravityStandaloneProcesses(),
     discoverAgyCliProcesses(),
     probeAgyCliActivity(paths, new Map()),
     queryAgyCliUsage(),
+    detectLocalAccountsBySurface({ expectedAccount: opts.account || "" }).catch(() => ({ desktopApp: null, ide: null, cli: null, primary: null })),
+    probeAgyTranscriptTokens(paths, new Map(), new Date(), { expectedAccount: opts.account || "" }).catch(() => ({ totalTokens: 0, fileCount: 0, bySurface: {} })),
   ]);
+
+  const maskEmail = (email) => {
+    if (!email || !email.includes("@")) return null;
+    const [local, domain] = email.split("@");
+    return `${local.slice(0, 2)}***@${domain}`;
+  };
+  const tokenBySurface = {};
+  for (const [surface, data] of Object.entries(tokenProbe.bySurface || {})) {
+    tokenBySurface[surface] = Object.values(data.daily || {}).reduce((sum, d) => sum + Number(d?.totalTokens || 0), 0);
+  }
 
   const standaloneNoQuotaHint = standaloneProcs.length > 0 && agProcs.length === 0 && agyQuota.status !== "connected"
     ? "已检测到运行中的 Antigravity 2.0 桌面版（Token 消耗可通过 .db/transcript.jsonl 正常统计），但新版 App 不再在命令行暴露 --csrf_token；如需 5h/每周配额窗口与自动邮箱识别，请安装并登录官方 agy CLI。"
@@ -1203,7 +1419,12 @@ async function runDoctor(opts) {
     nodeVersion: process.versions.node,
     nodeSupported: major >= 20,
     platform: `${process.platform}/${process.arch}`,
-    familyAccount: opts.account || null,
+    familyAccount: opts.account ? maskEmail(opts.account) : null,
+    localAccountsBySurface: {
+      desktopApp: maskEmail(localAccounts.desktopApp),
+      ide: maskEmail(localAccounts.ide),
+      cli: maskEmail(localAccounts.cli),
+    },
     agyCliProcesses: agyProcs.map((p) => p.pid),
     agyCliQuotaStatus: agyQuota.status,
     agyCliBinary: agyQuota.binary,
@@ -1213,6 +1434,9 @@ async function runDoctor(opts) {
     agyTotalSessions: agyActivity.totalSessions,
     agyActiveToday: agyActivity.activeSessionsToday,
     agyLastActivityAt: agyActivity.lastActivityAt,
+    scannedTokenSessions: tokenProbe.fileCount,
+    scannedTotalTokens: tokenProbe.totalTokens,
+    scannedTokensBySurface: tokenBySurface,
     antigravityIdeProcesses: agProcs.map((p) => ({ pid: p.pid, ports: p.ports })),
     antigravityStandaloneProcesses: standaloneProcs.map((p) => ({ pid: p.pid, version: p.version, mode: p.mode })),
     ...(standaloneNoQuotaHint ? { hint: standaloneNoQuotaHint } : {}),
