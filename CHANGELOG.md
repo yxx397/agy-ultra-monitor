@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.3.9] - 2026-12-16
+
+### Fixed
+- **彻底根治 `agy usage --json` 超时阻塞导致 25s Watchdog 死循环（同时冻结 Token 上报与心跳升级）**：
+  - `findAgyBinaries` 按真实路径去重，找到已安装的绝对路径 `agy` 后不再重复追加裸 `"agy"`，消除同一二进制超时跑两遍（实测从 48 秒降至 ≤10 秒）；
+  - `queryAgyCliUsage` 单次超时缩至 `5s`、总预算封顶 `11s`；`collectSample` 中提前刷新 `lastAgyQuotaMono` 并套独立 `8s` 软超时，即使配额命令挂死也绝不阻塞 Token 扫描与远端心跳上报（`pushRemoteSnapshot` 超时同步放宽至 `8s`）。
+- **修复非 TUN 系统代理环境下自动升级无法触发的问题**：
+  - 新增 `parseWindowsSystemProxy`、`detectSystemProxyEnv` 与 `fetchTextWithProxyFallback`（仅用于公开只读 GitHub Releases API 与不可变标签 `vX.Y.Z` 下载，绝不传递任何凭据），当 Node 原生 `fetch` 直连 GitHub 失败时自动回退系统内置 `curl` 并注入环境变量代理 / macOS `scutil` / Windows 注册表系统代理；
+  - `checkRemoteVersion` 超时放宽至 `8s`，自动更新失败冷却从 `30 分钟` 缩短至 `10 分钟`，`performRestart` 补充异常兜底退出由 `launchd`/`systemd` 自动拉起新进程。
+
 ## [1.3.8] - 2026-12-16
 
 ### Fixed

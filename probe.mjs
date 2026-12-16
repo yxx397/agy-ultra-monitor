@@ -2844,6 +2844,56 @@ export function parseMacSystemProxy(scutilOutput) {
   return Object.keys(env).length > 0 ? env : null;
 }
 
+export function parseWindowsSystemProxy(regOutput) {
+  const text = String(regOutput || "");
+  if (!text) return null;
+  const enableMatch = text.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-f]+)/i);
+  if (!enableMatch || Number.parseInt(enableMatch[1], 16) !== 1) return null;
+  const serverMatch = text.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i);
+  const raw = serverMatch ? serverMatch[1].trim() : "";
+  if (!raw || raw.includes("@") || /[\0\r\n]/.test(raw)) return null;
+
+  const isSafeEndpoint = (ep) => {
+    const cleaned = ep.replace(/^https?:\/\//i, "").replace(/^socks5?:\/\//i, "");
+    return /^[a-zA-Z0-9._:\[\]-]+:\d{1,5}$/.test(cleaned);
+  };
+  const normalizeProxyUrl = (ep, defaultScheme = "http") => {
+    const trimmed = ep.trim();
+    if (!trimmed || trimmed.includes("@")) return "";
+    if (/^(?:https?|socks5?):\/\//i.test(trimmed)) return isSafeEndpoint(trimmed) ? trimmed : "";
+    return isSafeEndpoint(trimmed) ? `${defaultScheme}://${trimmed}` : "";
+  };
+
+  const env = {};
+  if (raw.includes("=")) {
+    for (const part of raw.split(";")) {
+      const idx = part.indexOf("=");
+      if (idx <= 0) continue;
+      const proto = part.slice(0, idx).trim().toLowerCase();
+      const target = part.slice(idx + 1).trim();
+      if (proto === "https") {
+        const u = normalizeProxyUrl(target, "http");
+        if (u) env.HTTPS_PROXY = u;
+      } else if (proto === "http") {
+        const u = normalizeProxyUrl(target, "http");
+        if (u) env.HTTP_PROXY = u;
+      } else if (proto === "socks" || proto === "socks5") {
+        const u = normalizeProxyUrl(target, "socks5");
+        if (u) env.ALL_PROXY = u;
+      }
+    }
+  } else {
+    const u = normalizeProxyUrl(raw, "http");
+    if (u) {
+      env.HTTPS_PROXY = u;
+      env.HTTP_PROXY = u;
+    }
+  }
+  if (!env.HTTPS_PROXY && env.HTTP_PROXY) env.HTTPS_PROXY = env.HTTP_PROXY;
+  if (!env.HTTPS_PROXY && env.ALL_PROXY) env.HTTPS_PROXY = env.ALL_PROXY;
+  return Object.keys(env).length > 0 ? env : null;
+}
+
 export async function detectMacSystemProxyEnv(platform = process.platform) {
   if (platform !== "darwin") return null;
   for (const bin of ["/usr/sbin/scutil", "scutil"]) {
@@ -2857,13 +2907,150 @@ export async function detectMacSystemProxyEnv(platform = process.platform) {
   return null;
 }
 
+export async function detectSystemProxyEnv(platform = process.platform) {
+  if (platform === "darwin") return detectMacSystemProxyEnv(platform);
+  if (platform === "win32") {
+    try {
+      const { stdout } = await execFileBounded(
+        "reg",
+        ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"],
+        { timeout: 2500, windowsHide: true },
+      );
+      return parseWindowsSystemProxy(stdout);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+// Public read-only HTTPS GET helper with automatic system-proxy curl fallback (for GitHub version checks & tag downloads).
+// Never pass secrets or Bearer tokens here; only used for public unauthenticated GitHub endpoints.
+export async function fetchTextWithProxyFallback(
+  url,
+  {
+    headers = {},
+    timeoutMs = 8_000,
+    fetchImpl = fetch,
+    execImpl = execFileBounded,
+    detectProxyImpl = detectSystemProxyEnv,
+    platform = process.platform,
+    baseEnv = process.env,
+    allowCurlFallback = undefined,
+  } = {},
+) {
+  let fetchError = null;
+  try {
+    const res = await fetchImpl(url, {
+      cache: "no-store",
+      ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.ok) {
+      const text = typeof res.text === "function"
+        ? await res.text()
+        : (typeof res.json === "function" ? JSON.stringify(await res.json()) : "");
+      return { ok: true, status: res.status ?? 200, text, via: "fetch" };
+    }
+    fetchError = new Error(`HTTP ${res.status}`);
+    fetchError.status = res.status;
+  } catch (err) {
+    fetchError = err;
+  }
+
+  // Only fall back to system curl when using real global fetch (or explicitly enabled in tests)
+  const canUseCurl = allowCurlFallback ?? (fetchImpl === fetch);
+  if (!canUseCurl) {
+    return {
+      ok: false,
+      status: fetchError?.status ?? 0,
+      text: "",
+      error: fetchError?.message || "fetch failed",
+      via: "fetch",
+    };
+  }
+
+  // Resolve safe proxy env (prefer explicit env vars without credentials, else OS system proxy)
+  const safeProxyEnv = {};
+  for (const key of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "no_proxy"]) {
+    const val = typeof baseEnv?.[key] === "string" ? baseEnv[key].trim() : "";
+    if (val && !val.includes("@") && !/[\0\r\n]/.test(val)) safeProxyEnv[key] = val;
+  }
+  const hasEnvProxy = Boolean(
+    safeProxyEnv.HTTPS_PROXY || safeProxyEnv.https_proxy || safeProxyEnv.HTTP_PROXY || safeProxyEnv.http_proxy || safeProxyEnv.ALL_PROXY || safeProxyEnv.all_proxy,
+  );
+  const sysProxy = hasEnvProxy ? null : await detectProxyImpl(platform).catch(() => null);
+  const effectiveProxy = hasEnvProxy ? safeProxyEnv : sysProxy;
+
+  // If fetch returned a definitive HTTP 4xx/5xx without any proxy configured, don't mask it
+  if (fetchError?.status >= 400 && !effectiveProxy) {
+    return {
+      ok: false,
+      status: fetchError.status,
+      text: "",
+      error: fetchError.message,
+      via: "fetch",
+    };
+  }
+
+  const curlBins = platform === "win32"
+    ? ["curl.exe", "curl"]
+    : platform === "darwin"
+      ? ["/usr/bin/curl", "curl"]
+      : ["curl", "/usr/bin/curl"];
+  const maxSec = Math.max(3, Math.ceil(timeoutMs / 1000));
+  const connectSec = Math.min(maxSec, 6);
+  const headerArgs = [];
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (!k || v === undefined || v === null || /[\0\r\n]/.test(`${k}${v}`)) continue;
+    headerArgs.push("-H", `${k}: ${v}`);
+  }
+  const curlArgs = [
+    "-fsSL",
+    "--max-time",
+    String(maxSec),
+    "--connect-timeout",
+    String(connectSec),
+    ...headerArgs,
+    url,
+  ];
+  const mergedEnv = effectiveProxy ? { ...baseEnv, ...effectiveProxy } : baseEnv;
+
+  let curlErr = null;
+  for (const bin of curlBins) {
+    try {
+      const { stdout } = await execImpl(bin, curlArgs, {
+        timeout: timeoutMs + 2000,
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+        env: mergedEnv,
+      });
+      return { ok: true, status: 200, text: stdout, via: effectiveProxy ? "curl-proxy" : "curl" };
+    } catch (err) {
+      curlErr = err;
+      if (err?.code !== "ENOENT") break;
+    }
+  }
+  return {
+    ok: false,
+    status: fetchError?.status ?? 0,
+    text: "",
+    error: fetchError?.message || curlErr?.message || "network failed",
+    via: "curl",
+  };
+}
+
 export async function findAgyBinaries(platform = process.platform, homeDir = os.homedir()) {
-  const candidates = [];
-  if (process.env.AGY_BIN) candidates.push(process.env.AGY_BIN);
+  const absCandidates = [];
+  const bareCandidates = platform === "win32" ? ["agy.exe", "agy.cmd", "agy"] : ["agy"];
+  if (process.env.AGY_BIN) {
+    if (process.env.AGY_BIN.includes("/") || process.env.AGY_BIN.includes("\\")) absCandidates.push(process.env.AGY_BIN);
+    else bareCandidates.unshift(process.env.AGY_BIN);
+  }
   if (platform === "win32") {
     const localAppData = process.env.LOCALAPPDATA || join(homeDir, "AppData", "Local");
     const appData = process.env.APPDATA || join(homeDir, "AppData", "Roaming");
-    candidates.push(
+    absCandidates.push(
       join(homeDir, ".local", "bin", "agy.exe"),
       join(homeDir, ".gemini", "antigravity-cli", "bin", "agy.exe"),
       join(homeDir, ".antigravity", "bin", "agy.exe"),
@@ -2871,12 +3058,9 @@ export async function findAgyBinaries(platform = process.platform, homeDir = os.
       join(localAppData, "Programs", "Antigravity", "resources", "bin", "agy.exe"),
       join(localAppData, "Antigravity", "agy.exe"),
       join(appData, "npm", "agy.cmd"),
-      "agy.exe",
-      "agy.cmd",
-      "agy",
     );
   } else {
-    candidates.push(
+    absCandidates.push(
       join(homeDir, ".local", "bin", "agy"),
       join(homeDir, ".gemini", "antigravity-cli", "bin", "agy"),
       join(homeDir, ".antigravity", "bin", "agy"),
@@ -2889,32 +3073,40 @@ export async function findAgyBinaries(platform = process.platform, homeDir = os.
         "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
         "/Applications/Antigravity.app/Contents/Resources/bin/agy",
       ] : []),
-      "agy",
     );
     try {
       const nvmDir = join(homeDir, ".nvm", "versions", "node");
       const versions = await readdir(nvmDir);
       for (const ver of versions.sort().reverse()) {
-        candidates.push(join(nvmDir, ver, "bin", "agy"));
+        absCandidates.push(join(nvmDir, ver, "bin", "agy"));
       }
     } catch {
       // No nvm directory
     }
   }
+
   const existing = [];
-  for (const bin of new Set(candidates)) {
-    if (!bin.includes("/") && !bin.includes("\\")) {
-      existing.push(bin);
-      continue;
-    }
+  const seenReal = new Set();
+  for (const bin of new Set(absCandidates)) {
     try {
       await access(bin);
+      let realKey = bin;
+      try {
+        realKey = realpathSync(bin);
+      } catch {
+        // Keep original path if realpath fails
+      }
+      if (platform === "win32") realKey = realKey.toLowerCase();
+      if (seenReal.has(realKey)) continue;
+      seenReal.add(realKey);
       existing.push(bin);
     } catch {
       // Binary not at this path
     }
   }
-  return existing;
+  // Only fall back to bare PATH lookup when no absolute binary exists (prevents running the same agy twice on timeout)
+  if (existing.length > 0) return existing;
+  return [...new Set(bareCandidates)];
 }
 
 export function parseAgyUsageStdout(stdout) {
@@ -2960,16 +3152,27 @@ export async function queryAgyCliUsage(
     execImpl = execFileBounded,
     detectProxyImpl = detectMacSystemProxyEnv,
     baseEnv = process.env,
+    perCallTimeoutMs = 5_000,
+    totalBudgetMs = 11_000,
   } = {},
 ) {
   const bins = binCandidates ?? await findAgyBinaries(platform);
+  const startedMs = performance.now();
+  const remainingMs = () => Math.max(0, totalBudgetMs - (performance.now() - startedMs));
+
   const tryBins = async (extraEnv) => {
     let lastError = null;
     for (const bin of bins) {
+      const rem = remainingMs();
+      if (rem < 1200) {
+        lastError = lastError || "ETIMEDOUT";
+        break;
+      }
+      const callTimeout = Math.min(perCallTimeoutMs, Math.max(1500, Math.floor(rem)));
       try {
         const spec = buildAgyUsageExecSpec(bin, platform);
         const { stdout } = await execImpl(spec.command, spec.args, {
-          timeout: 12_000,
+          timeout: callTimeout,
           maxBuffer: 1024 * 1024,
           windowsHide: true,
           ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
@@ -2986,6 +3189,10 @@ export async function queryAgyCliUsage(
         }
       } catch (err) {
         lastError = err?.code || err?.message || "exec failed";
+        // If an installed binary timed out or failed (not ENOENT), stop duplicating identical timeouts across mirrors
+        if (err?.code !== "ENOENT" && (bin.includes("/") || bin.includes("\\"))) {
+          break;
+        }
       }
     }
     return { status: "unavailable", binary: null, accountEmail: null, buckets: [], error: lastError };
@@ -2998,7 +3205,7 @@ export async function queryAgyCliUsage(
   const hasExplicitProxy = Boolean(
     baseEnv.HTTPS_PROXY || baseEnv.https_proxy || baseEnv.HTTP_PROXY || baseEnv.http_proxy || baseEnv.ALL_PROXY || baseEnv.all_proxy,
   );
-  if (platform === "darwin" && !hasExplicitProxy && bins.length > 0) {
+  if (platform === "darwin" && !hasExplicitProxy && bins.length > 0 && remainingMs() >= 1500) {
     const sysProxy = await detectProxyImpl(platform);
     if (sysProxy) {
       const retried = await tryBins(sysProxy);

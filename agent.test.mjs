@@ -10,6 +10,8 @@ import {
   computePoolDelta,
   defaultAgyStatePaths,
   detectLocalAccountsBySurface,
+  fetchTextWithProxyFallback,
+  findAgyBinaries,
   inspectHostedRootAuth,
   mergeSqliteWalBuffers,
   normalizeAgyUsagePayload,
@@ -21,6 +23,7 @@ import {
   parseMacSystemProxy,
   parseProcessLine,
   parseStandaloneAntigravityLine,
+  parseWindowsSystemProxy,
   probeAgyCliActivity,
   probeAgyTranscriptTokens,
   queryAgyCliUsage,
@@ -2131,6 +2134,91 @@ test("agy-family aligned token scanner: fast steps query, WAL+pure-JS B-tree fal
     assert.ok(winPaths.conversationDirs.some((p) => p.includes("antigravity-chat")));
     assert.ok(winPaths.conversationDirs.some((p) => p.includes("gemini-home")));
     assert.ok(winPaths.t3SessionRoots.some((p) => p.includes("t3-home")));
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v1.3.9 reliability: quota soft-timeout never stalls heartbeat/tokens, deduplicated agy binaries, and system-proxy curl fallback for GitHub updates", async () => {
+  // 1. parseWindowsSystemProxy handles single host:port, protocol-mapped proxy, disabled state, and rejects credentials
+  assert.deepEqual(
+    parseWindowsSystemProxy("    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    127.0.0.1:7890\r\n"),
+    { HTTPS_PROXY: "http://127.0.0.1:7890", HTTP_PROXY: "http://127.0.0.1:7890" },
+  );
+  assert.deepEqual(
+    parseWindowsSystemProxy("    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892\r\n"),
+    { HTTPS_PROXY: "http://127.0.0.1:7891", HTTP_PROXY: "http://127.0.0.1:7890", ALL_PROXY: "socks5://127.0.0.1:7892" },
+  );
+  assert.equal(parseWindowsSystemProxy("    ProxyEnable    REG_DWORD    0x0\r\n    ProxyServer    REG_SZ    127.0.0.1:7890\r\n"), null);
+  assert.equal(parseWindowsSystemProxy("    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    user:pass@127.0.0.1:7890\r\n"), null);
+
+  // 2. fetchTextWithProxyFallback falls back to system curl + OS system proxy when direct Node fetch fails
+  let capturedCurl = null;
+  const fallbackRes = await fetchTextWithProxyFallback("https://raw.githubusercontent.com/yxx397/agy-ultra-monitor/v1.3.9/version.json", {
+    timeoutMs: 3000,
+    fetchImpl: async () => { throw new Error("connect ETIMEDOUT"); },
+    allowCurlFallback: true,
+    detectProxyImpl: async () => ({ HTTPS_PROXY: "http://127.0.0.1:7890" }),
+    execImpl: async (bin, args, execOpts) => {
+      capturedCurl = { bin, args, proxy: execOpts?.env?.HTTPS_PROXY };
+      return { stdout: '{"version":"1.3.9"}', stderr: "" };
+    },
+    baseEnv: {},
+  });
+  assert.equal(fallbackRes.ok, true);
+  assert.equal(fallbackRes.via, "curl-proxy");
+  assert.equal(fallbackRes.text, '{"version":"1.3.9"}');
+  assert.equal(capturedCurl.proxy, "http://127.0.0.1:7890");
+  assert.ok(capturedCurl.args.includes("-fsSL"));
+
+  // 3. findAgyBinaries drops bare "agy" duplicate once a real absolute binary exists
+  const tmpDir = await mkdtemp(join(os.tmpdir(), "agy-mon-v139-"));
+  try {
+    const { mkdir } = await import("node:fs/promises");
+    const fakeBinDir = join(tmpDir, ".local", "bin");
+    await mkdir(fakeBinDir, { recursive: true });
+    const fakeAgy = join(fakeBinDir, process.platform === "win32" ? "agy.exe" : "agy");
+    await writeFile(fakeAgy, "#!/bin/sh\n", "utf8");
+    const found = await findAgyBinaries(process.platform, tmpDir);
+    assert.ok(found.includes(fakeAgy));
+    assert.equal(found.includes("agy"), false);
+
+    // 4. Hung queryAgyCliUsage must NEVER block collectSample from completing token scan & remote heartbeat ingest
+    let ingestReceived = null;
+    const state = {
+      prevModels: [],
+      prevAgyModels: [],
+      agyQuota: null,
+      lastAgyQuotaMono: 0,
+      otelOffset: 0,
+      agyFileSizes: new Map(),
+      transcriptCache: new Map(),
+      historyPct: [],
+      stats: { localDropEvents: 0, agyTurns: 0, agyBytes: 0, geminiRequests: 0, geminiTokens: 0 },
+      sync: { status: "pending", lastSuccessAt: null, lastError: null },
+      telemetryPath: join(tmpDir, "missing-tel.json"),
+    };
+    const t0 = performance.now();
+    const snap = await collectSample(state, {
+      member: "Member-Win",
+      account: "",
+      endpoint: "https://dashboard.example.com/api/family-usage/ingest",
+      token: "fqa_test_token_12345678901234567890123456789012",
+      otelFile: "",
+      demo: false,
+      agyPaths: { conversationDirs: [], brainDirs: [], orcaSessionRoots: [], metaFiles: [] },
+      quotaSoftTimeoutMs: 60,
+      queryAgyQuotaImpl: () => new Promise(() => {}), // hangs forever
+      fetchImpl: async (_url, init) => {
+        ingestReceived = JSON.parse(init.body);
+        return new Response(JSON.stringify({ accepted: true, duplicate: false, stale: false, latestAgentVersion: "1.3.9" }), { status: 200 });
+      },
+    });
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 3000, `Expected collectSample to finish quickly despite hung quota, took ${elapsedMs}ms`);
+    assert.ok(ingestReceived, "Remote heartbeat ingest must still succeed when quota command hangs");
+    assert.equal(snap.sync.status, "ok");
+    assert.ok(state.lastAgyQuotaMono > 0, "lastAgyQuotaMono must advance so hung quota does not retry every 30s");
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

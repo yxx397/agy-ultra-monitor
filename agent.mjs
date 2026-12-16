@@ -13,6 +13,7 @@ import {
   discoverAgyCliProcesses,
   discoverAntigravityProcesses,
   discoverAntigravityStandaloneProcesses,
+  fetchTextWithProxyFallback,
   probeAgyCliActivity,
   probeAgyTranscriptTokens,
   queryAgyCliUsage,
@@ -30,7 +31,8 @@ const VERSION_FAIL_RETRY_MS = 30_000;
 const VERSION_FORCE_MIN_INTERVAL_MS = 3_000;
 const AUTO_UPDATE_INITIAL_DELAY_MS = 60_000;
 const AUTO_UPDATE_INTERVAL_MS = 5 * 60_000;
-const AUTO_UPDATE_FAILURE_COOLDOWN_MS = 30 * 60_000;
+const AUTO_UPDATE_FAILURE_COOLDOWN_MS = 10 * 60_000;
+const AGY_QUOTA_SOFT_TIMEOUT_MS = 8_000;
 const SAMPLE_WATCHDOG_MS = 25_000;
 
 export function readLocalVersion(dir = __dirname) {
@@ -75,13 +77,13 @@ export async function checkRemoteVersion({
   ];
   const results = await Promise.all(sources.map(async (item) => {
     try {
-      const res = await fetchImpl(item.url, {
-        cache: "no-store",
-        ...(item.headers ? { headers: item.headers } : {}),
-        signal: AbortSignal.timeout(4000),
+      const res = await fetchTextWithProxyFallback(item.url, {
+        headers: item.headers || {},
+        timeoutMs: 8_000,
+        fetchImpl,
       });
-      if (!res.ok) return null;
-      const data = await res.json();
+      if (!res.ok || !res.text) return null;
+      const data = JSON.parse(res.text);
       const latest = item.extract(data).trim().replace(/^v/i, "");
       if (!/^\d+\.\d+\.\d+$/.test(latest)) return null;
       return { latest, source: item.source };
@@ -833,10 +835,38 @@ export async function collectSample(state, opts) {
     if (opts.agyPaths) return Promise.resolve({ desktopApp: null, ide: null, cli: null, primary: null });
     return detectLocalAccountsBySurface({ expectedAccount: opts.account || "" }).catch(() => ({ desktopApp: null, ide: null, cli: null, primary: null }));
   };
+  // Advance lastAgyQuotaMono up front and bound quota refresh with an independent soft timeout so a slow/hung
+  // `agy usage --json` subprocess NEVER stalls token scanning or remote heartbeat ingestion into a 25s watchdog loop.
+  if (shouldRefreshAgyQuota) {
+    state.lastAgyQuotaMono = monoNow;
+  }
+  const runBoundedQuotaRefresh = () => {
+    if (!shouldRefreshAgyQuota) return Promise.resolve(state.agyQuota);
+    const softTimeoutMs = Number(opts.quotaSoftTimeoutMs) > 0 ? Number(opts.quotaSoftTimeoutMs) : AGY_QUOTA_SOFT_TIMEOUT_MS;
+    const queryFn = typeof opts.queryAgyQuotaImpl === "function"
+      ? opts.queryAgyQuotaImpl
+      : () => queryAgyCliUsage(opts.agyBinaries);
+    let timer = null;
+    return Promise.race([
+      Promise.resolve().then(queryFn).catch(() => null),
+      new Promise((resolveTimeout) => {
+        timer = setTimeout(() => {
+          resolveTimeout(
+            state.agyQuota?.buckets?.length
+              ? state.agyQuota
+              : { status: "unavailable", binary: null, accountEmail: null, buckets: [], error: `quota refresh timed out (${softTimeoutMs}ms)` },
+          );
+        }, softTimeoutMs);
+        timer.unref?.();
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  };
   const [agyProcs, agyActivity, agyQuotaResult, transcriptTokens, localAccounts] = await Promise.all([
     opts.demo ? Promise.resolve([{ pid: 17427, command: "agy" }]) : discoverAgyCliProcesses(),
     probeAgyCliActivity(agyPaths, state.agyFileSizes, calibratedNow),
-    shouldRefreshAgyQuota ? queryAgyCliUsage(opts.agyBinaries) : Promise.resolve(state.agyQuota),
+    runBoundedQuotaRefresh(),
     opts.demo
       ? Promise.resolve({ daily: {}, minutesByDay: {}, bySurface: {}, totalTokens: 0, freshTokens: 0, cacheReadTokens: 0, fileCount: 0, nextCache: state.transcriptCache || new Map(), cacheDirty: false })
       : probeAgyTranscriptTokens(agyPaths, state.transcriptCache, calibratedNow, {
@@ -1120,7 +1150,7 @@ async function pushRemoteSnapshot(endpoint, token, snapshot, intervalDelta) {
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(8000),
     });
     const localAfterMs = Date.now();
     const rttMs = Math.max(0, localAfterMs - localBeforeMs);
@@ -1551,7 +1581,12 @@ async function main() {
     if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
     cleanupPidFile();
     await closeUiServer();
-    await scheduleAgentRestart(dir);
+    try {
+      await scheduleAgentRestart(dir);
+    } catch (err) {
+      console.warn(`[agy-monitor] Restart fallback exit: ${err?.message || err}`);
+      setTimeout(() => process.exit(1), 500).unref();
+    }
   };
 
   const triggerAutoUpdate = (hintedLatestVersion = null) => {

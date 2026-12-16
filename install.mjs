@@ -833,19 +833,51 @@ export async function runSelfUpgrade(
     }
 
     if (source !== "git") {
+      // Load proxy-aware public fetch helper from probe.mjs when present (standalone install.mjs still works without it)
+      let fetchPublicText = async (url, headers = {}) => {
+        const res = await fetchImpl(url, {
+          cache: "no-store",
+          ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
+          signal: AbortSignal.timeout(12_000),
+        });
+        const text = !res.ok
+          ? ""
+          : typeof res.text === "function"
+            ? await res.text()
+            : (typeof res.json === "function" ? JSON.stringify(await res.json()) : "");
+        return { ok: res.ok, status: res.status ?? 200, text };
+      };
+      if (fetchImpl === fetch) {
+        for (const probeCandidate of [join(installDir, "probe.mjs"), join(__dirname, "probe.mjs")]) {
+          if (!existsSync(probeCandidate)) continue;
+          try {
+            const probe = await import(pathToFileURL(resolve(probeCandidate)).href);
+            if (typeof probe.fetchTextWithProxyFallback === "function") {
+              fetchPublicText = (url, headers = {}) => probe.fetchTextWithProxyFallback(url, {
+                headers,
+                timeoutMs: 12_000,
+                fetchImpl,
+              });
+              break;
+            }
+          } catch {
+            // Keep default fetch
+          }
+        }
+      }
+
       // Strictly download runtime code ONLY from immutable GitHub release tags (never from third-party sync servers)
       const cleanTargetMatch = String(targetVersion || "").trim().match(SEMVER_TAG_RE);
       let resolvedTagVer = cleanTargetMatch ? cleanTargetMatch[1] : "";
       if (!resolvedTagVer) {
-        const relRes = await fetchImpl(GITHUB_LATEST_RELEASE_API, {
-          cache: "no-store",
-          headers: { Accept: "application/vnd.github+json", "User-Agent": "agy-ultra-monitor" },
-          signal: AbortSignal.timeout(10_000),
+        const relRes = await fetchPublicText(GITHUB_LATEST_RELEASE_API, {
+          Accept: "application/vnd.github+json",
+          "User-Agent": "agy-ultra-monitor",
         });
         if (!relRes.ok) {
-          throw new Error(`查询 GitHub 最新 Release 失败 (${relRes.status})`);
+          throw new Error(`查询 GitHub 最新 Release 失败 (${relRes.status || relRes.error || "network"})`);
         }
-        const relData = await relRes.json();
+        const relData = JSON.parse(relRes.text);
         const tagMatch = String(relData?.tag_name || "").trim().match(SEMVER_TAG_RE);
         if (!tagMatch) {
           throw new Error("GitHub 最新 Release 标签格式无效");
@@ -855,11 +887,11 @@ export async function runSelfUpgrade(
 
       const tagRef = `v${resolvedTagVer}`;
       const tagBase = `${GITHUB_RAW_REPO}/${tagRef}`;
-      const verRes = await fetchImpl(`${tagBase}/version.json`, { cache: "no-store", signal: AbortSignal.timeout(10_000) });
+      const verRes = await fetchPublicText(`${tagBase}/version.json`);
       if (!verRes.ok) {
-        throw new Error(`下载更新失败: ${tagBase}/version.json (${verRes.status})`);
+        throw new Error(`下载更新失败: ${tagBase}/version.json (${verRes.status || verRes.error || "network"})`);
       }
-      const verText = await verRes.text();
+      const verText = verRes.text;
       let remoteVer = "";
       try {
         const parsed = JSON.parse(verText);
@@ -875,11 +907,11 @@ export async function runSelfUpgrade(
       for (const file of RUNTIME_FILES) {
         if (file === "version.json") continue;
         const url = `${tagBase}/${file}`;
-        const res = await fetchImpl(url, { cache: "no-store", signal: AbortSignal.timeout(10_000) });
+        const res = await fetchPublicText(url);
         if (!res.ok) {
-          throw new Error(`下载更新失败: ${url} (${res.status})`);
+          throw new Error(`下载更新失败: ${url} (${res.status || res.error || "network"})`);
         }
-        await writeFile(join(stageDir, file), await res.text(), "utf8");
+        await writeFile(join(stageDir, file), res.text, "utf8");
       }
       source = `github:${tagRef}`;
     }
