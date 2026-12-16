@@ -312,8 +312,24 @@ async function detectLocalAccount(probeModulePath, installDir) {
   return null;
 }
 
-async function enrollWithGroupKey(serverOrigin, joinToken, payload) {
-  const res = await fetch(`${serverOrigin}/api/family-usage/enroll`, {
+async function enrollWithGroupKey(serverOrigin, joinToken, payload, probeModulePath = "") {
+  let doFetch = (url, init) => fetch(url, init);
+  if (probeModulePath && existsSync(probeModulePath)) {
+    try {
+      const probe = await import(pathToFileURL(resolve(probeModulePath)).href);
+      if (typeof probe.fetchWithSystemProxy === "function") {
+        doFetch = (url, init) => probe.fetchWithSystemProxy(url, {
+          method: init.method,
+          headers: init.headers,
+          body: init.body,
+          timeoutMs: 12_000,
+        });
+      }
+    } catch {
+      // Keep default fetch
+    }
+  }
+  const res = await doFetch(`${serverOrigin}/api/family-usage/enroll`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${joinToken}`,
@@ -589,17 +605,17 @@ export async function runUninstaller(installDir = join(os.homedir(), ".agy-ultra
 export async function syncRepoBeforeInstall(repoDir = __dirname, execGit = execFileAsync) {
   if (!existsSync(join(repoDir, ".git"))) return { status: "not_git" };
   try {
-    const { stdout: dirty } = await execGit("git", ["-C", repoDir, "status", "--porcelain"], { timeout: 3000 });
+    const { stdout: dirty } = await execGit("git", ["-C", repoDir, "status", "--porcelain"], { timeout: 3000, windowsHide: true });
     if (dirty.trim()) return { status: "dirty" };
-    await execGit("git", ["-C", repoDir, "fetch", "--quiet", "origin", "main"], { timeout: 5000 });
+    await execGit("git", ["-C", repoDir, "fetch", "--quiet", "origin", "main"], { timeout: 5000, windowsHide: true });
     const { stdout: countOut } = await execGit(
       "git",
       ["-C", repoDir, "rev-list", "--count", "HEAD..origin/main"],
-      { timeout: 3000 },
+      { timeout: 3000, windowsHide: true },
     );
     const behind = Number(countOut.trim()) || 0;
     if (behind <= 0) return { status: "up_to_date", behind: 0 };
-    await execGit("git", ["-C", repoDir, "pull", "--ff-only", "origin", "main"], { timeout: 10_000 });
+    await execGit("git", ["-C", repoDir, "pull", "--ff-only", "origin", "main"], { timeout: 10_000, windowsHide: true });
     return { status: "updated", behind };
   } catch {
     return { status: "skipped" };
@@ -683,12 +699,17 @@ export async function runInstaller(opts = parseInstallArgs(), helpers = {}) {
   let token = isLocalOnly ? "" : (opts.memberToken || (canReuseExisting ? existingConfig.token.trim() : ""));
   let remark = deviceName;
   if (!isLocalOnly && !token) {
-    const enrolled = await enrollWithGroupKey(effectiveServer, effectiveJoinToken, {
-      deviceName,
-      deviceId,
-      accountEmail: detectedEmail || null,
-      platform: `${process.platform}/${process.arch}`,
-    });
+    const enrolled = await enrollWithGroupKey(
+      effectiveServer,
+      effectiveJoinToken,
+      {
+        deviceName,
+        deviceId,
+        accountEmail: detectedEmail || null,
+        platform: `${process.platform}/${process.arch}`,
+      },
+      join(opts.dir, "probe.mjs"),
+    );
     token = enrolled.token;
     remark = enrolled.member?.remark || deviceName;
   }
@@ -1047,8 +1068,10 @@ export async function scheduleAgentRestart(installDir = join(os.homedir(), ".agy
   }
   if (process.platform === "win32") {
     const vbsPath = join(installDir, "start-hidden.vbs");
-    await writeFile(vbsPath, buildWindowsVbs(process.execPath, agentPath), "utf8");
-    spawn("cmd.exe", ["/d", "/s", "/c", `ping -n 2 127.0.0.1 >nul & wscript.exe "${vbsPath}"`], {
+    await writeFile(vbsPath, buildWindowsVbs(process.execPath, agentPath), "utf8").catch(() => {});
+    // Use pure Node detached delayed respawn instead of wscript.exe so Windows 11 24H2 / enterprise policies disabling VBScript never orphan the daemon
+    const respawnScript = 'const { spawn } = require("node:child_process"); setTimeout(() => { spawn(process.execPath, [process.argv[1]], { detached: true, stdio: "ignore", windowsHide: true }).unref(); }, 1500);';
+    spawn(process.execPath, ["-e", respawnScript, agentPath], {
       detached: true,
       stdio: "ignore",
       windowsHide: true,

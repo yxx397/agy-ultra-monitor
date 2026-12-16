@@ -32,12 +32,54 @@ function toBeijingDateKey(date = new Date()) {
   }).format(date);
 }
 
+function normalizeHookQuotaBuckets(payload) {
+  const groups = payload?.quota?.groups ?? payload?.usage?.groups ?? payload?.groups;
+  if (!Array.isArray(groups)) return null;
+  const buckets = [];
+  for (const group of groups) {
+    const rawGroup = String(group?.name || "").replace(/[\0\r\n]+/g, " ").trim().slice(0, 80);
+    const shortGroup = /claude|gpt/i.test(rawGroup) ? "Claude/GPT" : /gemini/i.test(rawGroup) ? "Gemini" : rawGroup;
+    for (const b of group?.buckets ?? []) {
+      const frac = b?.remaining_fraction ?? b?.remainingFraction;
+      if (typeof frac !== "number" || !Number.isFinite(frac)) continue;
+      const clamped = Math.min(1, Math.max(0, frac));
+      const cleanWindow = String(b?.window || "").replace(/[\0\r\n]+/g, " ").trim().slice(0, 24) || null;
+      const windowTag = cleanWindow === "5h" ? "5h" : cleanWindow === "weekly" ? "每周" : (cleanWindow || "");
+      const modelId = String(b?.id || `${shortGroup || "quota"}-${cleanWindow || "quota"}`).replace(/[\0\r\n]+/g, " ").trim().slice(0, 80) || "quota";
+      const label = (shortGroup && windowTag ? `${shortGroup} · ${windowTag}` : String(b?.name || b?.id || "Quota")).replace(/[\0\r\n]+/g, " ").trim().slice(0, 80) || "Quota";
+      const rawReset = b?.reset_time ?? b?.resetAt;
+      const resetMs = typeof rawReset === "string" ? Date.parse(rawReset) : Number.NaN;
+      buckets.push({
+        modelId,
+        label,
+        groupName: rawGroup || null,
+        window: cleanWindow,
+        remainingPct: Number((clamped * 100).toFixed(2)),
+        usedPct: Number(((1 - clamped) * 100).toFixed(2)),
+        resetAt: Number.isFinite(resetMs) ? new Date(resetMs).toISOString() : null,
+      });
+    }
+  }
+  if (buckets.length === 0) return null;
+  const order = { "gemini-5h": 0, "gemini-weekly": 1, "3p-5h": 2, "3p-weekly": 3 };
+  buckets.sort((a, b) => (order[a.modelId] ?? 99) - (order[b.modelId] ?? 99));
+  return buckets.slice(0, 16);
+}
+
 export function extractStatuslineMetrics(payload) {
   if (!payload || typeof payload !== "object") return null;
   const sessionId = String(payload.session_id || payload.conversation_id || "").trim();
-  const rawEmail = typeof payload.email === "string" ? payload.email.trim().toLowerCase() : "";
+  const rawEmailCandidate =
+    payload.email
+    ?? payload.user_email
+    ?? payload.userEmail
+    ?? payload.account?.email
+    ?? payload.user?.email
+    ?? "";
+  const rawEmail = typeof rawEmailCandidate === "string" ? rawEmailCandidate.trim().toLowerCase() : "";
   const email = rawEmail.includes("@") ? rawEmail : null;
-  if (!sessionId && !email) return null;
+  const quotaBuckets = normalizeHookQuotaBuckets(payload);
+  if (!sessionId && !email && !quotaBuckets) return null;
 
   const ctx = payload.context_window && typeof payload.context_window === "object" ? payload.context_window : {};
   const inputTokens = Number(ctx.total_input_tokens);
@@ -57,6 +99,7 @@ export function extractStatuslineMetrics(payload) {
     inputTokens: Number.isFinite(inputTokens) ? Math.max(0, Math.round(inputTokens)) : 0,
     outputTokens: Number.isFinite(outputTokens) ? Math.max(0, Math.round(outputTokens)) : 0,
     totalTokens,
+    quotaBuckets,
   };
 }
 
@@ -74,6 +117,7 @@ export function recordStatuslinePayload(
   const expectedAccount = typeof config.account === "string" ? config.account.trim().toLowerCase() : "";
   const telemetryPath = join(agentDir, "agy-telemetry.json");
   const state = readJsonSafe(telemetryPath, {
+    expectedAccount,
     sessions: {},
     foreignSessions: {},
     daily: {},
@@ -81,8 +125,20 @@ export function recordStatuslinePayload(
     lastEmail: null,
     lastObservedEmail: null,
     lastObservedAt: null,
+    lastQuota: null,
     updatedAt: null,
   });
+  // Reset cached account-scoped telemetry cleanly if the user rebound this device to a different family account
+  const prevExpected = typeof state.expectedAccount === "string" ? state.expectedAccount.trim().toLowerCase() : "";
+  if (expectedAccount && prevExpected && prevExpected !== expectedAccount) {
+    state.sessions = {};
+    state.foreignSessions = {};
+    state.daily = {};
+    state.recentMinutes = {};
+    state.lastEmail = null;
+    state.lastQuota = null;
+  }
+  state.expectedAccount = expectedAccount;
   if (!state.sessions || typeof state.sessions !== "object") state.sessions = {};
   if (!state.foreignSessions || typeof state.foreignSessions !== "object") state.foreignSessions = {};
   if (!state.daily || typeof state.daily !== "object") state.daily = {};
@@ -166,6 +222,13 @@ export function recordStatuslinePayload(
     }
   }
 
+  if (metrics.quotaBuckets) {
+    state.lastQuota = {
+      observedAt: nowIso,
+      email: metrics.email || state.lastEmail || null,
+      buckets: metrics.quotaBuckets,
+    };
+  }
   if (metrics.email) {
     state.lastEmail = metrics.email;
     state.lastObservedEmail = metrics.email;

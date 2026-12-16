@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { access, mkdir, readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
@@ -14,6 +14,7 @@ import {
   discoverAntigravityProcesses,
   discoverAntigravityStandaloneProcesses,
   fetchTextWithProxyFallback,
+  fetchWithSystemProxy,
   probeAgyCliActivity,
   probeAgyTranscriptTokens,
   queryAgyCliUsage,
@@ -123,6 +124,8 @@ export function parseSemverTag(raw) {
   return /^\d+\.\d+\.\d+$/.test(cleaned) ? cleaned : null;
 }
 
+const AUTO_UPDATE_LOCK_TTL_MS = 90_000;
+
 export async function runAutoUpdateCheck({
   currentVersion = readLocalVersion(),
   serverOrigin = "",
@@ -134,7 +137,14 @@ export async function runAutoUpdateCheck({
   state = {},
   nowMs = Date.now(),
 } = {}) {
-  if (state.upgrading) return { action: "skipped", reason: "in_flight" };
+  // Auto-release stuck upgrading lock after 90s so a stalled restart never permanently disables future upgrades
+  if (state.upgrading) {
+    const started = Number(state.upgradingStartedAt || 0);
+    if (!started || (nowMs >= started && nowMs - started < AUTO_UPDATE_LOCK_TTL_MS)) {
+      return { action: "skipped", reason: "in_flight" };
+    }
+    state.upgrading = false;
+  }
   const hinted = parseSemverTag(hintedLatestVersion);
   const ver = hinted && compareSemver(hinted, currentVersion) > 0
     ? { current: currentVersion, latest: hinted, updateAvailable: true, source: "ingest" }
@@ -150,6 +160,7 @@ export async function runAutoUpdateCheck({
     return { action: "skipped", reason: "cooldown", latest: ver.latest };
   }
   state.upgrading = true;
+  state.upgradingStartedAt = nowMs;
   try {
     const result = await upgradeFn(installDir, { targetVersion: ver.latest });
     console.log(`[agy-monitor] 发现新版本 v${ver.latest}（当前 v${currentVersion}），已自动更新，正在无感重启…`);
@@ -157,6 +168,7 @@ export async function runAutoUpdateCheck({
     return { action: "upgraded", latest: ver.latest, source: result?.source ?? null };
   } catch (err) {
     state.upgrading = false;
+    state.upgradingStartedAt = 0;
     state.lastAutoUpgradeFailedVersion = ver.latest;
     state.lastAutoUpgradeFailedAt = nowMs;
     console.warn(`[agy-monitor] 自动更新至 v${ver.latest} 失败，将在稍后重试: ${err?.message || err}`);
@@ -229,13 +241,20 @@ export function loadScanCache(cachePath) {
   return map;
 }
 
-export function saveScanCache(cachePath, cacheMap) {
+export function saveScanCache(cachePath, cacheMap, nowMs = Date.now()) {
   if (!cachePath || !(cacheMap instanceof Map)) return false;
   const dir = dirname(cachePath);
   const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+  const minMtimeMs = nowMs - 36 * 86_400_000;
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const entries = Object.fromEntries(cacheMap.entries());
+    const entries = {};
+    for (const [k, v] of cacheMap.entries()) {
+      if (!v || typeof v !== "object") continue;
+      const latest = Math.max(Number(v.mtimeMs || 0), Number(v.walMtimeMs || 0));
+      if (latest > 0 && latest < minMtimeMs) continue;
+      entries[k] = v;
+    }
     writeFileSync(tmpPath, JSON.stringify({ v: 2, entries }), { encoding: "utf8", mode: 0o600 });
     renameSync(tmpPath, cachePath);
     return true;
@@ -468,7 +487,11 @@ export function applyForeignAccountFilter(
 
     for (const surface of allSurfaceKeys) {
       const surfData = rawBySurface[surface] || { daily: {}, minutesByDay: {} };
-      const surfActive = activeEmailBySurface[surface] ?? activeEmail ?? null;
+      // Respect explicit per-surface email (including explicit `null` for unknown native surface)
+      // so a personal login on one client never contaminates an unrelated native surface.
+      const surfActive = Object.prototype.hasOwnProperty.call(activeEmailBySurface, surface)
+        ? activeEmailBySurface[surface]
+        : (activeEmail ?? null);
       const existingSlot = prevSurfaces[surface]
         || (sameAccount && allSurfaceKeys.size === 1 && inputLedger?.initialized
           ? {
@@ -814,11 +837,17 @@ export async function collectSample(state, opts) {
   const hookObservedEmail = typeof hookState.lastObservedEmail === "string" && hookState.lastObservedEmail.includes("@")
     ? hookState.lastObservedEmail.trim().toLowerCase()
     : null;
+  const hookObservedMs = typeof hookState.lastObservedAt === "string" ? Date.parse(hookState.lastObservedAt) : Number.NaN;
   const hookObservedRecent = Boolean(
     hookObservedEmail
-    && typeof hookState.lastObservedAt === "string"
-    && Number.isFinite(Date.parse(hookState.lastObservedAt))
-    && Math.abs(calibratedNow.getTime() - Date.parse(hookState.lastObservedAt)) <= 5 * 60_000,
+    && Number.isFinite(hookObservedMs)
+    && Math.abs(calibratedNow.getTime() - hookObservedMs) <= 5 * 60_000,
+  );
+  // Keep trusting lastObservedEmail for 24h so a foreign account switch never "forgets" after 5 minutes and reverts to an older lastEmail
+  const hookObservedValid = Boolean(
+    hookObservedEmail
+    && Number.isFinite(hookObservedMs)
+    && Math.abs(calibratedNow.getTime() - hookObservedMs) <= 24 * 3600_000,
   );
   const hookAccountSwitched = Boolean(hookObservedRecent && hookObservedEmail !== state.lastObservedHookEmail);
   if (hookObservedRecent) state.lastObservedHookEmail = hookObservedEmail;
@@ -888,7 +917,37 @@ export async function collectSample(state, opts) {
   state.stats.agyTurns += agyActivity.turnsDelta;
   state.stats.agyBytes += agyActivity.bytesDelta;
 
-  const agyQuota = state.agyQuota || { status: "unavailable", binary: null, buckets: [] };
+  const hookDailyRaw = hookState.daily && typeof hookState.daily === "object" ? hookState.daily : {};
+  const hookEmail = typeof hookState.lastEmail === "string" && hookState.lastEmail.includes("@") ? hookState.lastEmail.trim().toLowerCase() : null;
+  const rawQuotaEmail = state.agyQuota?.accountEmail || null;
+  const cliActiveEmail = rawQuotaEmail || (hookObservedValid ? hookObservedEmail : null) || localAccounts?.cli || hookEmail || null;
+  const skipCliForForeignAccount = Boolean(opts.account && cliActiveEmail && cliActiveEmail !== opts.account);
+
+  let agyQuota = state.agyQuota || { status: "unavailable", binary: null, buckets: [] };
+  // Passive statusLine quota fallback (zero-latency, zero-subprocess): if `agy usage --json` is unavailable/timed out
+  // and the active CLI account is NOT foreign, reuse fresh quota buckets captured passively within the last 6 hours.
+  if (
+    !skipCliForForeignAccount
+    && (!Array.isArray(agyQuota.buckets) || agyQuota.buckets.length === 0)
+    && hookState.lastQuota
+    && Array.isArray(hookState.lastQuota.buckets)
+    && hookState.lastQuota.buckets.length > 0
+  ) {
+    const qObsMs = Date.parse(hookState.lastQuota.observedAt || "");
+    const qEmail = typeof hookState.lastQuota.email === "string" ? hookState.lastQuota.email.trim().toLowerCase() : null;
+    const qFresh = Number.isFinite(qObsMs) && Math.abs(calibratedNow.getTime() - qObsMs) <= 6 * 3600_000;
+    const qAccountOk = !opts.account || !qEmail || qEmail === opts.account;
+    if (qFresh && qAccountOk) {
+      agyQuota = {
+        ...agyQuota,
+        status: "connected",
+        binary: agyQuota.binary || "statusline-hook",
+        accountEmail: agyQuota.accountEmail || qEmail,
+        buckets: hookState.lastQuota.buckets,
+        error: null,
+      };
+    }
+  }
   const effectiveDelta = antigravity.models.length > 0 ? delta : computePoolDelta(state.prevAgyModels, agyQuota.buckets);
   if (agyQuota.buckets.length > 0) {
     state.prevAgyModels = agyQuota.buckets;
@@ -897,9 +956,6 @@ export async function collectSample(state, opts) {
     }
   }
 
-  const hookDailyRaw = hookState.daily && typeof hookState.daily === "object" ? hookState.daily : {};
-  const hookEmail = typeof hookState.lastEmail === "string" && hookState.lastEmail.includes("@") ? hookState.lastEmail.trim().toLowerCase() : null;
-  const cliActiveEmail = agyQuota.accountEmail || (hookObservedRecent ? hookObservedEmail : null) || localAccounts?.cli || hookEmail || null;
   const desktopAppActiveEmail = localAccounts?.desktopApp || antigravity.accountEmail || null;
   const ideActiveEmail = antigravity.accountEmail || localAccounts?.ide || foreignIdeEmail || null;
 
@@ -911,8 +967,8 @@ export async function collectSample(state, opts) {
     }
   }
 
-  // If ANY active native surface is signed into the bound family account, hosted surfaces without explicit
-  // per-slot OAuth mismatch stay attributed to the family account rather than being zeroed by another surface's personal login.
+  // Strictly isolate native surfaces: a foreign account on one surface (e.g. CLI) must NEVER be projected onto
+  // an unrelated native surface (e.g. Desktop App or IDE) whose own account was not observed as foreign.
   const nativeEmails = [desktopAppActiveEmail, ideActiveEmail, cliActiveEmail].filter(Boolean);
   const anyNativeMatchesFamily = Boolean(opts.account && nativeEmails.includes(opts.account));
   const hostedFallbackEmail = anyNativeMatchesFamily
@@ -928,14 +984,13 @@ export async function collectSample(state, opts) {
       || foreignIdeEmail
       || null);
   const activeEmailBySurface = {
-    desktopApp: desktopAppActiveEmail || detectedActiveEmail,
-    ide: ideActiveEmail || detectedActiveEmail,
-    cli: cliActiveEmail || detectedActiveEmail,
+    desktopApp: desktopAppActiveEmail,
+    ide: ideActiveEmail,
+    cli: cliActiveEmail,
     orca: hostedFallbackEmail,
     t3code: hostedFallbackEmail,
     acp: hostedFallbackEmail,
   };
-  const skipCliForForeignAccount = Boolean(opts.account && cliActiveEmail && cliActiveEmail !== opts.account);
 
   const currentLedger = state.accountFilterLedger || (opts.demo ? null : loadAccountFilterLedger(filterLedgerPath));
   const filterResult = opts.demo
@@ -1143,14 +1198,15 @@ async function pushRemoteSnapshot(endpoint, token, snapshot, intervalDelta) {
   try {
     const fetchFn = intervalDelta.fetchImpl || fetch;
     const localBeforeMs = Date.now();
-    const res = await fetchFn(endpoint, {
+    const res = await fetchWithSystemProxy(endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(8000),
+      timeoutMs: 8000,
+      fetchImpl: fetchFn,
     });
     const localAfterMs = Date.now();
     const rttMs = Math.max(0, localAfterMs - localBeforeMs);
@@ -1538,6 +1594,15 @@ async function main() {
   };
   if (!opts.demo) {
     await mkdir(installDir, { recursive: true, mode: 0o700 }).catch(() => {});
+    // Trim oversized daemon log (>5MB) on startup to prevent unbounded disk growth
+    try {
+      const logPath = join(installDir, "agent.log");
+      const st = statSync(logPath);
+      if (st.isFile() && st.size > 5 * 1024 * 1024) {
+        const buf = readFileSync(logPath);
+        writeFileSync(logPath, buf.subarray(Math.max(0, buf.length - 200 * 1024)));
+      }
+    } catch { /* ignore */ }
     try { writeFileSync(pidPath, `${process.pid}\n`, { encoding: "utf8", mode: 0o600 }); } catch { /* ignore */ }
     if (!opts.deviceId) {
       const savedCfg = loadSavedConfig(opts.configPath);
@@ -1679,6 +1744,13 @@ async function main() {
       autoUpdateTimer = setTimeout(async () => {
         if (stopped) return;
         try {
+          // Self-heal if disk version.json is already newer than runningVersion (e.g. files swapped but prior restart was interrupted)
+          const diskVer = readLocalVersion(installDir);
+          if (diskVer && compareSemver(diskVer, runningVersion) > 0) {
+            console.log(`[agy-monitor] 检测到磁盘已就绪新版本 v${diskVer}（当前运行 v${runningVersion}），正在自动重启切换…`);
+            await performRestart(installDir);
+            return;
+          }
           await triggerAutoUpdate(null);
         } finally {
           scheduleAutoUpdate(AUTO_UPDATE_INTERVAL_MS);

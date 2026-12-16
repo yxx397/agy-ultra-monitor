@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.4.0] - 2026-12-16
+
+### Added & Hardened
+- **纯 Node.js 零依赖 HTTP CONNECT 代理隧道（全链路穿透非 TUN 系统代理）**：
+  - `probe.mjs` 新增 `requestHttpsViaHttpProxy` 与 `fetchWithSystemProxy`，当原生 `fetch` 直连超时或失败时自动走环境变量或 macOS `scutil` / Windows 注册表系统代理隧道；
+  - 覆盖远端上报（`POST /api/family-usage/ingest`）、入组配对（`POST /api/family-usage/enroll`）、GitHub 版本检查与不可变标签热更新下载；Bearer 令牌严格仅在进程内 TLS 隧道传输、绝不经过子进程命令行。
+- **Token 采集与缓存最终加固**：
+  - 修复跨目录同名 `.db` 经 `liveStepFingerprints` 去重后被合并覆盖丢失增量步骤的边界缺陷；
+  - 持久化 `scan-cache.json` 改用紧凑数组格式（体积缩减 ~65%）并自动淘汰 36 天前过期条目；守护进程启动时自动裁剪超过 5MB 的 `agent.log`。
+- **多账号与多端隔离彻底加固 + 被动配额兜底**：
+  - 严格隔离原生通道（`desktopApp` / `ide` / `cli`），一端登录个人号绝不传染给另一端未检测到邮箱的通道；
+  - 修复 `statusline-hook` 最近观测邮箱 5 分钟后“失忆”退回旧 `lastEmail` 的漏洞（延长有效窗口至 24 小时），补全 `user_email` / `userEmail` / `account.email` / `user.email` 提取与换绑账号自动重置旧状态；
+  - `statusline-hook.mjs` 新增被动捕获官方 CLI 配额快照（`lastQuota`），`agy usage --json` 超时/不可用时 0ms 无缝兜底。
+- **自动升级与跨平台自重启加固**：
+  - Windows 自动重启改用纯 Node 1.5s 延迟 `detached + windowsHide` 拉起新进程，彻底摆脱 `wscript.exe` / VBScript 依赖（兼容 Windows 11 24H2 与企业组策略）；
+  - `syncRepoBeforeInstall` 全部 `git` 命令补齐 `windowsHide: true` 消除 Windows 后台闪黑框；
+  - `runAutoUpdateCheck` 增加 90 秒防死锁 TTL，定时循环新增磁盘 `version.json > runningVersion` 漂移自愈重启。
+
 ## [1.3.9] - 2026-12-16
 
 ### Fixed

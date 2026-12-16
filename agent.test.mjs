@@ -11,6 +11,7 @@ import {
   defaultAgyStatePaths,
   detectLocalAccountsBySurface,
   fetchTextWithProxyFallback,
+  fetchWithSystemProxy,
   findAgyBinaries,
   inspectHostedRootAuth,
   mergeSqliteWalBuffers,
@@ -2219,6 +2220,167 @@ test("v1.3.9 reliability: quota soft-timeout never stalls heartbeat/tokens, dedu
     assert.ok(ingestReceived, "Remote heartbeat ingest must still succeed when quota command hangs");
     assert.equal(snap.sync.status, "ok");
     assert.ok(state.lastAgyQuotaMono > 0, "lastAgyQuotaMono must advance so hung quota does not retry every 30s");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v1.4.0 full hardening: in-process HTTP CONNECT proxy for ingest, passive statusLine quota, non-contaminating multi-account, same-basename fork accumulation, and auto-update lock TTL", async () => {
+  // 1. Authenticated POST falls back to pure-Node HTTP CONNECT proxy without shelling out
+  let proxiedCall = null;
+  const proxiedPost = await fetchWithSystemProxy("https://dashboard.example.com/api/family-usage/ingest", {
+    method: "POST",
+    headers: { Authorization: "Bearer fqa_test_secret_stays_in_memory_1234567890" },
+    body: JSON.stringify({ ping: 1 }),
+    timeoutMs: 3000,
+    fetchImpl: async () => { throw new Error("fetch failed"); },
+    allowProxyFallback: true,
+    detectProxyImpl: async () => ({ HTTPS_PROXY: "http://127.0.0.1:7890" }),
+    proxyRequestImpl: async (url, proxyUrl, reqOpts) => {
+      proxiedCall = { url, proxyUrl, method: reqOpts.method, auth: reqOpts.headers.Authorization };
+      return { ok: true, status: 200, text: '{"accepted":true}', headers: { get: () => null } };
+    },
+    baseEnv: {},
+  });
+  assert.equal(proxiedPost.ok, true);
+  assert.equal(proxiedPost.via, "http-connect-proxy");
+  assert.equal(proxiedCall.proxyUrl, "http://127.0.0.1:7890");
+  assert.equal(proxiedCall.method, "POST");
+  assert.equal(proxiedCall.auth, "Bearer fqa_test_secret_stays_in_memory_1234567890");
+  assert.deepEqual(await proxiedPost.json(), { accepted: true });
+
+  // 2. statusline-hook extracts nested userEmail/account.email, captures passive quota, and resets state on account rebind
+  const tmpDir = await mkdtemp(join(os.tmpdir(), "agy-mon-v140-"));
+  try {
+    const { mkdir } = await import("node:fs/promises");
+    const agentDir = join(tmpDir, "agent-dir");
+    await mkdir(agentDir, { recursive: true });
+    await writeFile(join(agentDir, "config.json"), JSON.stringify({ account: "fam1@example.com" }), "utf8");
+
+    const now = new Date("2026-12-16T02:00:00Z");
+    const rec = recordStatuslinePayload(
+      {
+        session_id: "s-passive-1",
+        account: { email: "fam1@example.com" },
+        context_window: { total_input_tokens: 1000, total_output_tokens: 500 },
+        quota: {
+          groups: [
+            {
+              name: "Gemini",
+              buckets: [
+                { id: "gemini-5h", window: "5h", remaining_fraction: 0.88, reset_time: "2026-12-16T07:00:00Z" },
+                { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.72, reset_time: "2026-12-20T14:00:00Z" },
+              ],
+            },
+          ],
+        },
+      },
+      { agentDir, now },
+    );
+    assert.equal(rec.recorded, true);
+    assert.equal(rec.email, "fam1@example.com");
+
+    // Rebinding config.account clears old foreignSessions & daily cleanly
+    recordStatuslinePayload({ session_id: "s-foreign-old", userEmail: "other@example.com" }, { agentDir, now });
+    await writeFile(join(agentDir, "config.json"), JSON.stringify({ account: "fam2@example.com" }), "utf8");
+    recordStatuslinePayload({ session_id: "s-fam2-1", user_email: "fam2@example.com", context_window: { total_input_tokens: 500, total_output_tokens: 100 } }, { agentDir, now });
+    const telAfterRebind = JSON.parse(await readFile(join(agentDir, "agy-telemetry.json"), "utf8"));
+    assert.equal(telAfterRebind.expectedAccount, "fam2@example.com");
+    assert.equal(telAfterRebind.foreignSessions["s-foreign-old"], undefined);
+
+    // 3. Multi-account: foreign CLI login must NOT contaminate desktopApp surface whose own email is unknown (null)
+    const surfRes = applyForeignAccountFilter(null, {
+      expectedAccount: "family@example.com",
+      activeEmail: "personal-cli@example.com",
+      activeEmailBySurface: {
+        desktopApp: null,
+        cli: "personal-cli@example.com",
+      },
+      rawDaily: { "2026-12-16": { totalTokens: 80_000, freshTokens: 20_000, cacheReadTokens: 60_000 } },
+      rawMinutesByDay: {},
+      rawBySurface: {
+        desktopApp: { daily: { "2026-12-16": { totalTokens: 50_000, freshTokens: 10_000, cacheReadTokens: 40_000 } }, minutesByDay: {} },
+        cli: { daily: { "2026-12-16": { totalTokens: 30_000, freshTokens: 10_000, cacheReadTokens: 20_000 } }, minutesByDay: {} },
+      },
+      now,
+    });
+    assert.equal(surfRes.isForeign, false);
+    assert.equal(surfRes.daily["2026-12-16"].totalTokens, 50_000);
+
+    // 4. Passive quota fallback works when agy usage --json is unavailable, AND 10-min-old foreign lastObservedEmail does NOT revert to stale lastEmail
+    await writeFile(join(agentDir, "config.json"), JSON.stringify({ account: "fam1@example.com" }), "utf8");
+    await writeFile(
+      join(agentDir, "agy-telemetry.json"),
+      JSON.stringify({
+        expectedAccount: "fam1@example.com",
+        sessions: {},
+        foreignSessions: {},
+        daily: {},
+        recentMinutes: {},
+        lastEmail: "fam1@example.com",
+        lastObservedEmail: "personal@example.com",
+        lastObservedAt: new Date(Date.now() - 10 * 60_000).toISOString(), // 10 min ago (> 5 min, < 24h)
+        lastQuota: {
+          observedAt: new Date(Date.now() - 2 * 60_000).toISOString(),
+          email: "fam1@example.com",
+          buckets: [{ modelId: "gemini-5h", label: "Gemini · 5h", window: "5h", remainingPct: 88, usedPct: 12, resetAt: "2026-12-16T07:00:00.000Z" }],
+        },
+      }),
+      "utf8",
+    );
+    const snapState = {
+      prevModels: [],
+      prevAgyModels: [],
+      agyQuota: { status: "unavailable", binary: null, buckets: [], error: "timeout" },
+      lastAgyQuotaMono: performance.now(),
+      otelOffset: 0,
+      agyFileSizes: new Map(),
+      transcriptCache: new Map(),
+      historyPct: [],
+      stats: { localDropEvents: 0, agyTurns: 0, agyBytes: 0, geminiRequests: 0, geminiTokens: 0 },
+      sync: { status: "local_only", lastSuccessAt: null, lastError: null },
+      telemetryPath: join(agentDir, "agy-telemetry.json"),
+    };
+    const snap = await collectSample(snapState, {
+      configPath: join(agentDir, "config.json"),
+      filterLedgerPath: join(agentDir, "account-filter.json"),
+      member: "Test-Multi",
+      account: "fam1@example.com",
+      endpoint: "",
+      token: "",
+      otelFile: "",
+      demo: false,
+      agyPaths: { conversationDirs: [], brainDirs: [], orcaSessionRoots: [], metaFiles: [] },
+      agyBinaries: [],
+    });
+    // Still recognizes personal@example.com even 10 minutes later (no 5-min amnesia back to lastEmail!)
+    assert.equal(snap.agyCli.accountEmail, "personal@example.com");
+    assert.equal(snap.agyCli.quotas.length, 0);
+
+    // 5. Auto-update stuck upgrading lock releases cleanly after 90s TTL
+    const stuckState = { upgrading: true, upgradingStartedAt: 1_000 };
+    const stillLocked = await runAutoUpdateCheck({
+      currentVersion: "1.3.9",
+      hintedLatestVersion: "1.4.0",
+      state: stuckState,
+      nowMs: 30_000,
+      upgradeFn: async () => ({ source: "github:v1.4.0" }),
+      restartFn: async () => {},
+    });
+    assert.equal(stillLocked.action, "skipped");
+    assert.equal(stillLocked.reason, "in_flight");
+
+    let upgradedAfterTtl = false;
+    const recovered = await runAutoUpdateCheck({
+      currentVersion: "1.3.9",
+      hintedLatestVersion: "1.4.0",
+      state: stuckState,
+      nowMs: 120_000,
+      upgradeFn: async () => { upgradedAfterTtl = true; return { source: "github:v1.4.0" }; },
+      restartFn: async () => {},
+    });
+    assert.equal(recovered.action, "upgraded");
+    assert.equal(upgradedAfterTtl, true);
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

@@ -6,6 +6,7 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import { basename, dirname, join, resolve, win32 } from "node:path";
+import tls from "node:tls";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -2568,6 +2569,31 @@ export async function probeAgyTranscriptTokens(
     ? sqliteModOverride
     : (discoveredDbs.length > 0 ? await loadNodeSqlite() : null);
 
+  const unpackStepEntry = (raw) => {
+    if (Array.isArray(raw)) {
+      const ts = Number(raw[0]);
+      if (!Number.isFinite(ts) || ts <= 0) return null;
+      const day = formatBeijingDateKey(new Date(ts));
+      const min = day >= minuteCutoffKey ? String(Math.floor(ts / 60_000)) : "";
+      return { ts, day, min, total: Number(raw[1]) || 0, fresh: Number(raw[2]) || 0, cacheRead: Number(raw[3]) || 0, fp: String(raw[4] || "") };
+    }
+    if (raw && typeof raw === "object" && Number.isFinite(Number(raw.ts))) {
+      return {
+        ts: Number(raw.ts),
+        day: typeof raw.day === "string" ? raw.day : formatBeijingDateKey(new Date(Number(raw.ts))),
+        min: typeof raw.min === "string" ? raw.min : "",
+        total: Number(raw.total) || 0,
+        fresh: Number(raw.fresh) || 0,
+        cacheRead: Number(raw.cacheRead) || 0,
+        fp: String(raw.fp || ""),
+      };
+    }
+    return null;
+  };
+  const packStepEntries = (entries) => (entries || [])
+    .filter((e) => e && Number.isFinite(e.ts) && e.ts > 0 && e.total > 0)
+    .map((e) => [e.ts, e.total, e.fresh, e.cacheRead, e.fp || ""]);
+
   const parsedDbResults = [];
   for (const dbInfo of discoveredDbs) {
     const cacheKey = `db:${dbInfo.path}`;
@@ -2589,7 +2615,12 @@ export async function probeAgyTranscriptTokens(
       && (cached.walSize ?? 0) === dbInfo.walSize
     ) {
       nextCache.set(cacheKey, cached);
-      parsedDbResults.push({ dbInfo, daily: cached.daily, minutesByDay: cached.minutesByDay, entries: cached.entries });
+      parsedDbResults.push({
+        dbInfo,
+        daily: cached.daily,
+        minutesByDay: cached.minutesByDay,
+        entries: cached.entries.map(unpackStepEntry).filter(Boolean),
+      });
       continue;
     }
 
@@ -2608,7 +2639,12 @@ export async function probeAgyTranscriptTokens(
       // Read failed (e.g., transient SQLITE_BUSY): NEVER poison cache with empty `{}`; keep prior cache if any
       if (hasValidCache) {
         nextCache.set(cacheKey, cached);
-        parsedDbResults.push({ dbInfo, daily: cached.daily, minutesByDay: cached.minutesByDay, entries: cached.entries });
+        parsedDbResults.push({
+          dbInfo,
+          daily: cached.daily,
+          minutesByDay: cached.minutesByDay,
+          entries: cached.entries.map(unpackStepEntry).filter(Boolean),
+        });
       }
       continue;
     }
@@ -2623,7 +2659,7 @@ export async function probeAgyTranscriptTokens(
       surface: dbInfo.surface,
       daily: parsedDaily,
       minutesByDay: dbMinutes,
-      entries: dbEntries,
+      entries: packStepEntries(dbEntries),
     };
     nextCache.set(cacheKey, nextRecord);
     parsedDbResults.push({ dbInfo, daily: parsedDaily, minutesByDay: dbMinutes, entries: dbEntries });
@@ -2654,6 +2690,33 @@ export async function probeAgyTranscriptTokens(
     return a.dbInfo.path.localeCompare(b.dbInfo.path);
   });
 
+  // Accumulate deduplicated DB increments per (convId, surface) before merging with transcript.jsonl,
+  // so two distinct DB files sharing a basename never overwrite each other's post-fork increments.
+  const dbAccumByConv = new Map();
+  const addDbContrib = (convId, surface, srcDaily, srcMinutes) => {
+    if (!srcDaily) return;
+    let rec = dbAccumByConv.get(convId);
+    if (!rec) {
+      rec = { surface, daily: {}, minutesByDay: {} };
+      dbAccumByConv.set(convId, rec);
+    }
+    for (const [dayKey, entry] of Object.entries(srcDaily)) {
+      if (dayKey < cutoffKey || !entry || entry.totalTokens <= 0) continue;
+      const dst = rec.daily[dayKey] || { totalTokens: 0, freshTokens: 0, cacheReadTokens: 0 };
+      dst.totalTokens += entry.totalTokens;
+      dst.freshTokens += entry.freshTokens;
+      dst.cacheReadTokens += entry.cacheReadTokens;
+      rec.daily[dayKey] = dst;
+    }
+    for (const [dayKey, dayMins] of Object.entries(srcMinutes || {})) {
+      if (dayKey < minuteCutoffKey || !dayMins) continue;
+      const dst = rec.minutesByDay[dayKey] || (rec.minutesByDay[dayKey] = {});
+      for (const [minKey, tok] of Object.entries(dayMins)) {
+        dst[minKey] = (dst[minKey] || 0) + tok;
+      }
+    }
+  };
+
   const liveStepFingerprints = new Set();
   for (const item of parsedDbResults) {
     const { dbInfo, entries } = item;
@@ -2665,14 +2728,14 @@ export async function probeAgyTranscriptTokens(
         repeats.set(e.fp, ord + 1);
         liveStepFingerprints.add(`${e.fp}:${ord}`);
       }
-      mergeConvDaily(dbInfo.convId, dbInfo.surface, item.daily, item.minutesByDay);
+      addDbContrib(dbInfo.convId, dbInfo.surface, item.daily, item.minutesByDay);
       continue;
     }
 
     // Hosted DB: exclude steps already counted by a native DB or earlier hosted parent fork
     const hasFingerprints = (entries || []).some((e) => Boolean(e.fp));
     if (!hasFingerprints) {
-      mergeConvDaily(dbInfo.convId, dbInfo.surface, item.daily, item.minutesByDay);
+      addDbContrib(dbInfo.convId, dbInfo.surface, item.daily, item.minutesByDay);
       continue;
     }
     const repeats = new Map();
@@ -2697,7 +2760,11 @@ export async function probeAgyTranscriptTokens(
         dm[e.min] = (dm[e.min] || 0) + e.total;
       }
     }
-    mergeConvDaily(dbInfo.convId, dbInfo.surface, dedupDaily, dedupMinutes);
+    addDbContrib(dbInfo.convId, dbInfo.surface, dedupDaily, dedupMinutes);
+  }
+
+  for (const [convId, rec] of dbAccumByConv.entries()) {
+    mergeConvDaily(convId, rec.surface, rec.daily, rec.minutesByDay);
   }
 
   // 6. Aggregate total and per-surface daily & minute buckets
@@ -2924,8 +2991,190 @@ export async function detectSystemProxyEnv(platform = process.platform) {
   return null;
 }
 
-// Public read-only HTTPS GET helper with automatic system-proxy curl fallback (for GitHub version checks & tag downloads).
-// Never pass secrets or Bearer tokens here; only used for public unauthenticated GitHub endpoints.
+function resolveSafeProxyEnv(baseEnv = process.env) {
+  const safe = {};
+  for (const key of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "no_proxy"]) {
+    const val = typeof baseEnv?.[key] === "string" ? baseEnv[key].trim() : "";
+    if (val && !val.includes("@") && !/[\0\r\n]/.test(val)) safe[key] = val;
+  }
+  return safe;
+}
+
+function pickHttpProxyUrl(proxyEnv) {
+  if (!proxyEnv || typeof proxyEnv !== "object") return "";
+  const candidates = [proxyEnv.HTTPS_PROXY, proxyEnv.https_proxy, proxyEnv.HTTP_PROXY, proxyEnv.http_proxy];
+  for (const raw of candidates) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (/^http:\/\/[^@\s/]+(?::\d{1,5})?\/?$/i.test(trimmed)) return trimmed;
+  }
+  return "";
+}
+
+// Pure-Node zero-dependency HTTPS request over an HTTP CONNECT proxy tunnel.
+// Keeps Authorization headers strictly in-process (never passed to external CLI argv) and enforces TLS verification.
+export function requestHttpsViaHttpProxy(
+  targetUrl,
+  proxyUrl,
+  { method = "GET", headers = {}, body = null, timeoutMs = 8_000 } = {},
+) {
+  return new Promise((resolve, reject) => {
+    let target;
+    let proxy;
+    try {
+      target = new URL(targetUrl);
+      proxy = new URL(proxyUrl);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    if (target.protocol !== "https:" || proxy.protocol !== "http:" || proxy.username || proxy.password) {
+      reject(new Error("Unsupported target or proxy URL"));
+      return;
+    }
+    const targetPort = Number(target.port) || 443;
+    const proxyPort = Number(proxy.port) || 80;
+    const authority = `${target.hostname}:${targetPort}`;
+    let settled = false;
+    let connectReq = null;
+    let tlsSocket = null;
+    let innerReq = null;
+
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      if (err) {
+        try { innerReq?.destroy(); } catch { /* ignore */ }
+        try { tlsSocket?.destroy(); } catch { /* ignore */ }
+        try { connectReq?.destroy(); } catch { /* ignore */ }
+        reject(err);
+      } else {
+        resolve(val);
+      }
+    };
+
+    const hardTimer = setTimeout(() => {
+      const err = new Error(`Proxy request timed out after ${timeoutMs}ms`);
+      err.code = "ETIMEDOUT";
+      finish(err);
+    }, timeoutMs + 500);
+    hardTimer.unref?.();
+
+    connectReq = http.request({
+      host: proxy.hostname,
+      port: proxyPort,
+      method: "CONNECT",
+      path: authority,
+      headers: { Host: authority },
+    });
+    connectReq.on("error", (err) => finish(err));
+    connectReq.on("connect", (res, socket, head) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        finish(new Error(`Proxy CONNECT failed (${res.statusCode})`));
+        return;
+      }
+      if (head && head.length > 0) socket.unshift(head);
+      tlsSocket = tls.connect({
+        socket,
+        servername: target.hostname,
+        rejectUnauthorized: true,
+      });
+      tlsSocket.on("error", (err) => finish(err));
+
+      const bodyBuf = body === null || body === undefined ? null : Buffer.from(String(body), "utf8");
+      const reqHeaders = {
+        Host: target.host,
+        Connection: "close",
+        ...headers,
+        ...(bodyBuf ? { "Content-Length": String(bodyBuf.length) } : {}),
+      };
+      innerReq = https.request(
+        {
+          createConnection: () => tlsSocket,
+          hostname: target.hostname,
+          port: targetPort,
+          path: `${target.pathname}${target.search}`,
+          method,
+          headers: reqHeaders,
+        },
+        (innerRes) => {
+          const chunks = [];
+          innerRes.on("data", (c) => chunks.push(c));
+          innerRes.on("end", () => {
+            const text = Buffer.concat(chunks).toString("utf8");
+            const status = innerRes.statusCode ?? 0;
+            const resHeaders = innerRes.headers || {};
+            finish(null, {
+              ok: status >= 200 && status < 300,
+              status,
+              text,
+              headers: {
+                get: (name) => {
+                  const v = resHeaders[String(name || "").toLowerCase()];
+                  return Array.isArray(v) ? v.join(", ") : (v ?? null);
+                },
+              },
+            });
+          });
+          innerRes.on("error", (err) => finish(err));
+        },
+      );
+      innerReq.on("error", (err) => finish(err));
+      if (bodyBuf) innerReq.write(bodyBuf);
+      innerReq.end();
+    });
+    connectReq.end();
+  });
+}
+
+// Authenticated-safe HTTPS fetch with pure-Node HTTP CONNECT system-proxy fallback (used for remote ingest POSTs).
+// Never shells out to curl so Bearer tokens stay strictly inside Node process memory.
+export async function fetchWithSystemProxy(
+  url,
+  {
+    method = "GET",
+    headers = {},
+    body = undefined,
+    timeoutMs = 8_000,
+    fetchImpl = fetch,
+    detectProxyImpl = detectSystemProxyEnv,
+    proxyRequestImpl = requestHttpsViaHttpProxy,
+    platform = process.platform,
+    baseEnv = process.env,
+    allowProxyFallback = undefined,
+  } = {},
+) {
+  try {
+    return await fetchImpl(url, {
+      method,
+      headers,
+      ...(body !== undefined ? { body } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (directErr) {
+    const canProxy = allowProxyFallback ?? (fetchImpl === fetch);
+    if (!canProxy || !String(url || "").startsWith("https://")) throw directErr;
+    const safeEnv = resolveSafeProxyEnv(baseEnv);
+    const hasEnvProxy = Boolean(safeEnv.HTTPS_PROXY || safeEnv.https_proxy || safeEnv.HTTP_PROXY || safeEnv.http_proxy);
+    const proxyEnv = hasEnvProxy ? safeEnv : await detectProxyImpl(platform).catch(() => null);
+    const httpProxy = pickHttpProxyUrl(proxyEnv);
+    if (!httpProxy) throw directErr;
+    const proxied = await proxyRequestImpl(url, httpProxy, { method, headers, body, timeoutMs });
+    return {
+      ok: proxied.ok,
+      status: proxied.status,
+      headers: proxied.headers,
+      text: async () => proxied.text,
+      json: async () => JSON.parse(proxied.text),
+      via: "http-connect-proxy",
+    };
+  }
+}
+
+// Public read-only HTTPS GET helper with pure-Node HTTP CONNECT proxy & system curl fallback
+// (for GitHub version checks & immutable tag downloads; never pass secrets or Bearer tokens here).
 export async function fetchTextWithProxyFallback(
   url,
   {
@@ -2934,6 +3183,7 @@ export async function fetchTextWithProxyFallback(
     fetchImpl = fetch,
     execImpl = execFileBounded,
     detectProxyImpl = detectSystemProxyEnv,
+    proxyRequestImpl = requestHttpsViaHttpProxy,
     platform = process.platform,
     baseEnv = process.env,
     allowCurlFallback = undefined,
@@ -2958,9 +3208,9 @@ export async function fetchTextWithProxyFallback(
     fetchError = err;
   }
 
-  // Only fall back to system curl when using real global fetch (or explicitly enabled in tests)
-  const canUseCurl = allowCurlFallback ?? (fetchImpl === fetch);
-  if (!canUseCurl) {
+  // Only fall back to proxy / system curl when using real global fetch (or explicitly enabled in tests)
+  const canFallback = allowCurlFallback ?? (fetchImpl === fetch);
+  if (!canFallback) {
     return {
       ok: false,
       status: fetchError?.status ?? 0,
@@ -2971,11 +3221,7 @@ export async function fetchTextWithProxyFallback(
   }
 
   // Resolve safe proxy env (prefer explicit env vars without credentials, else OS system proxy)
-  const safeProxyEnv = {};
-  for (const key of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "no_proxy"]) {
-    const val = typeof baseEnv?.[key] === "string" ? baseEnv[key].trim() : "";
-    if (val && !val.includes("@") && !/[\0\r\n]/.test(val)) safeProxyEnv[key] = val;
-  }
+  const safeProxyEnv = resolveSafeProxyEnv(baseEnv);
   const hasEnvProxy = Boolean(
     safeProxyEnv.HTTPS_PROXY || safeProxyEnv.https_proxy || safeProxyEnv.HTTP_PROXY || safeProxyEnv.http_proxy || safeProxyEnv.ALL_PROXY || safeProxyEnv.all_proxy,
   );
@@ -2991,6 +3237,21 @@ export async function fetchTextWithProxyFallback(
       error: fetchError.message,
       via: "fetch",
     };
+  }
+
+  // Try pure-Node HTTP CONNECT tunnel first when an HTTP/HTTPS system proxy is configured
+  const httpProxy = pickHttpProxyUrl(effectiveProxy);
+  if (httpProxy && String(url || "").startsWith("https://")) {
+    try {
+      const proxied = await proxyRequestImpl(url, httpProxy, { method: "GET", headers, timeoutMs });
+      if (proxied.ok) {
+        return { ok: true, status: proxied.status, text: proxied.text, via: "http-connect-proxy" };
+      }
+      fetchError = new Error(`HTTP ${proxied.status}`);
+      fetchError.status = proxied.status;
+    } catch {
+      // Fall through to curl (e.g. SOCKS5 or proxy quirk)
+    }
   }
 
   const curlBins = platform === "win32"
